@@ -85,6 +85,14 @@ _Static_assert(UI_FONT_W > 0 && UI_FONT_H > 0, "Invalid font dimensions");
 #define SINGLE_CHUNK_WORDS 512u
 #define SINGLE_GUARD_WORDS 8u
 #define SINGLE_MIN_CODES   32u
+/* Temporary A/B DC noise experiment. Same scheduled sampling in both phases. */
+#define NOISE_TEST_MS       60000u
+#define NOISE_INTERVAL_MS   31u
+#define NOISE_DRAIN_MS      3000u
+#define NOISE_SPIKE_UV      10000u
+#define NOISE_BIG_SPIKE_UV  50000u
+/* 3 tick increments guarantee at least about 2 ms quiet at 1 ms tick. */
+#define QUIET_SETTLE_TICKS  3u
 
 static const uint32_t tdiv_table_ns[] = {
     2000u, 4000u, 6000u, 10000u, 20000u, 40000u,
@@ -128,8 +136,8 @@ static volatile uint32_t wave_tiles, wave_sweeps;
 static volatile TFT_Result wave_result;
 /* Scope settings are writable in Live Expressions. All voltage values refer
  * to PA1, not an uncalibrated external attenuator. */
-volatile uint32_t scope_tdiv_ns = 20000u; /* requested via debugger */
-volatile uint32_t scope_tdiv_applied_ns = 20000u;
+volatile uint32_t scope_tdiv_ns = 2000u; /* requested via debugger */
+volatile uint32_t scope_tdiv_applied_ns = 2000u;
 volatile uint32_t scope_adc_mode = 0u; /* 0=DUAL, 1=TIM6 single ADC */
 volatile uint32_t scope_timer_rate_sps, scope_timer_psc, scope_timer_arr;
 volatile uint32_t scope_mode_error; /* 1=stop, 2=config, 3=cal, 4=start, 5=timer */
@@ -146,9 +154,14 @@ volatile uint32_t scope_frequency_method, scope_cross_frequency_hz;
 volatile uint32_t scope_fft_peak_hz, scope_fft_quality_permille;
 /* FFT diagnostics: power ratio x1000 (999999 = capped/no competitor).
  * Reject bitmask: 1=length/rate, 2=peak invalid, 4=energy, 8=ratio,
- * 16=below band, 32=above band. 0 means no rejection on a completed FFT. */
+ * 16=below band, 32=above band, 64=ambiguous Nyquist bin.
+ * 0 means no rejection on a completed ordinary FFT. */
 volatile uint32_t scope_fft_second_hz, scope_fft_ratio_permille;
 volatile uint32_t scope_fft_reject_mask;
+/* Experimental, NOT a valid frequency measurement. A Nyquist-bin peak can
+ * be alternating ADC offset, a real tone, or an aliased signal.
+ * 0=no candidate, 1=strong Nyquist-bin activity, 2=quality rejected. */
+volatile uint32_t scope_nyquist_status, scope_nyquist_candidate_hz;
 static float fft_re[FFT_MAX_N], fft_im[FFT_MAX_N];
 /* Read-only Dual ADC diagnostics. Mean in 1/1000 ADC code; skew in ps.
  * Gain ratio = ADC2/ADC1 x1000; fit = explained tone power x1000. */
@@ -163,9 +176,9 @@ static uint32_t adc_diag_last_ms;
 
 static uint32_t timer_ticks, adc_activity_event, adc_activity_ms;
 static bool redraw_wait = true;
-static uint32_t last_requested_tdiv = 20000u;
+static uint32_t last_requested_tdiv = 2000u;
 volatile uint32_t scope_vdiv_mv = 500u;
-volatile uint32_t scope_vref_mv = 3300u;
+volatile uint32_t scope_vref_mv = 3292u;
 volatile uint32_t scope_center_mv = 1650u;
 volatile uint32_t scope_snapshot_ok, scope_snapshot_rejected;
 volatile uint32_t scope_frequency_hz, scope_min_mv, scope_max_mv;
@@ -251,6 +264,33 @@ volatile uint32_t adc_rate_window_us, adc_rate_window_blocks, adc_rate_rejected;
 static volatile uint32_t adc_rate_irq_cycle, adc_rate_irq_ms, adc_rate_irq_half;
 static uint32_t adc_rate_anchor_cycle, adc_rate_anchor_ms, adc_rate_anchor_half;
 static bool adc_rate_have_anchor;
+/* V14: write ONLY noise_test_start (1=start A/B, 2=cancel).
+ * status: 0=idle, 1=A/TFT on, 2=draining, 3=B/TFT off, 4=done, 5=aborted.
+ * error: 1=precondition, 2=ADC/settings changed, 3=TFT fault/drain timeout,
+ * 4=user cancel. The display resumes automatically after either result.
+ * Results are independent of ordinary Scope_Analyze() and use raw samples.
+ * Each accepted window: 4096 samples; spike counts are WINDOWS, not pulses. */
+typedef struct {
+    uint32_t frame_count, rejected_count, missed_slots;
+    uint32_t spike_count, big_spike_count, max_vpp_uv, avg_vpp_uv;
+    uint32_t rms_noise_uv, avg_adc1_mcode, avg_adc2_mcode;
+    uint32_t busy_frames, tft_jobs, tft_pixel_bytes;
+} NoiseResult;
+volatile uint32_t noise_test_start, noise_test_status, noise_test_error;
+volatile uint32_t noise_elapsed_ms, noise_result_seq;
+volatile uint32_t scope_render_enable=1u; /* read-only actual scheduling state */
+volatile uint32_t noise_slots_per_phase=NOISE_TEST_MS/NOISE_INTERVAL_MS;
+volatile NoiseResult noise_on, noise_off, noise_quiet;
+/* V15: read-only. Quiet scheduling affects ordinary fast RUN captures only.
+ * 0=idle, 1=settling, 2=waiting for fresh complete DMA half. */
+volatile uint32_t quiet_state, quiet_frames, quiet_rejected;
+static uint32_t quiet_start_ms, quiet_anchor_event;
+static bool quiet_clean_done; /* allow at most one pre-capture self-clean */
+typedef struct { uint64_t vpp, var, sum1, sum2; } NoiseTotals;
+static NoiseTotals noise_totals, quiet_totals;
+static uint32_t noise_phase_ms, noise_next_slot, noise_last_event;
+static uint32_t noise_jobs_start, noise_bytes_start, noise_ref;
+static uint32_t noise_pending_slot; /* number of slots already attempted or skipped */
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -555,6 +595,12 @@ static void Scope_Labels(void)
             snprintf(header[3],24,"PER:%lu.%03lums",(unsigned long)(ns/1000000u),(unsigned long)((ns/1000u)%1000u));
         else snprintf(header[3],24,"PER:%lu.%03luus",(unsigned long)(ns/1000u),(unsigned long)(ns%1000u));
     }
+    /* Distinguish a spectral candidate from a measured frequency. PER and
+     * the ordinary FRQ validity/average remain unavailable at Nyquist. */
+    if(frame_valid && !scope_frequency_valid && scope_nyquist_status==1u) {
+        uint32_t khz=(scope_nyquist_candidate_hz+500u)/1000u;
+        snprintf(header[2],24,"NYQ?:%lu.%03luMHz",(unsigned long)(khz/1000u),(unsigned long)(khz%1000u));
+    }
     if (frame_valid && scope_duty_valid)
         snprintf(footer[0],24,"DTY: %lu.%lu%%",(unsigned long)(scope_duty_permille/10u),(unsigned long)(scope_duty_permille%10u));
     if (frame_vdiv_mv >= 1000u)
@@ -623,6 +669,33 @@ static bool Scope_FFTFrequency(uint32_t n, uint32_t rate, double *frequency)
         fft_re[k]=p;total+=p;
         if(p>maxp) {maxp=p;peak=k;}
     }
+    /* No interpolation at the real-valued Nyquist endpoint. Report only
+     * a candidate, NEVER a valid input frequency. Keep the ordinary path
+     * and its thresholds untouched. For this special branch use one-sided
+     * energy (interior bins x2; the Nyquist endpoint x1). */
+    if(peak==len/2u && maxp>0.0f && total>0.0f) {
+        float main_power=maxp, weighted_total=maxp, second=0.0f;
+        uint32_t second_bin=0u;
+        for(uint32_t k=1u;k<peak;++k) {
+            float power=2.0f*fft_re[k];
+            weighted_total+=power;
+            if(peak-k<=2u) main_power+=power;
+            else if(power>second) {second=power;second_bin=k;}
+        }
+        scope_nyquist_candidate_hz=(rate+1u)/2u;
+        scope_fft_peak_hz=scope_nyquist_candidate_hz; /* bin center only */
+        scope_fft_second_hz=(uint32_t)(((uint64_t)second_bin*rate+len/2u)/len);
+        scope_fft_quality_permille=(uint32_t)(1000.0f*main_power/weighted_total+0.5f);
+        scope_fft_ratio_permille=second>0.0f ?
+            (uint32_t)fminf(999999.0f,1000.0f*(maxp/second)+0.5f) : 999999u;
+        uint32_t reject=64u; /* fundamentally ambiguous, always invalid */
+        if(len<FFT_MAX_N) reject|=1u; /* require full diagnostic FFT */
+        if(main_power<0.35f*weighted_total) reject|=4u;
+        if(maxp<1.5f*second) reject|=8u;
+        scope_fft_reject_mask=reject;
+        scope_nyquist_status=(reject==64u)?1u:2u;
+        return false;
+    }
     if(peak<2u || peak>=len/2u-1u || !(maxp>0.0f) || !(total>0.0f)) {
         scope_fft_reject_mask=2u;return false;
     }
@@ -643,7 +716,7 @@ static bool Scope_FFTFrequency(uint32_t n, uint32_t rate, double *frequency)
     double hz=((double)peak+(double)delta)*(double)rate/(double)len;
     scope_fft_peak_hz=(uint32_t)(hz+0.5);
     /* At least 35% of spectral energy in the main lobe, and peak >= 1.5x
-     * competing peak power. Experimental upper limit remains 0.48 Fs. */
+     * competing peak power. Experimental ordinary-frequency upper limit remains 0.495 Fs. */
     scope_fft_second_hz=(uint32_t)(((uint64_t)second_bin*rate+len/2u)/len);
     /* Cap before conversion; avoid division by zero and integer overflow. */
     scope_fft_ratio_permille=second>0.0f ?
@@ -772,6 +845,7 @@ static void Scope_Analyze(uint32_t n, uint32_t rate)
     scope_frequency_method=0u;scope_cross_frequency_hz=0u;
     scope_fft_peak_hz=0u;scope_fft_quality_permille=0u;
     scope_fft_second_hz=scope_fft_ratio_permille=scope_fft_reject_mask=0u;
+    scope_nyquist_status=scope_nyquist_candidate_hz=0u;
     uint32_t trigger=0u; bool trigger_found=false;
     bool roll=scope_adc_mode && td>=ROLL_MIN_TDIV_NS;
     float trigger_frac=0.0f;
@@ -1335,14 +1409,44 @@ static bool Scope_SelfClean(uint32_t now)
     return true;
 }
 
+/* The DMA is never stopped. After the entire TFT queue drains, wait
+ * for settling, then anchor to the current half-event generation.
+ * Wait three subsequent half completions: two for a wholly fresh half,
+ * plus one guard for an IRQ pending at the anchor.
+ * The existing Scope_Snapshot() still checks DMA ownership before/after.
+ * No SPI submissions are permitted while waiting in this state. */
+static void Quiet_Reset(void)
+{
+    quiet_state=0u;
+}
+static bool Quiet_Ready(uint32_t now)
+{
+    if(!TFT_Idle()) {Quiet_Reset();return false;}
+    if(quiet_state==0u) {
+        quiet_start_ms=now;quiet_state=1u;return false;
+    }
+    if(quiet_state==1u) {
+        if((uint32_t)(now-quiet_start_ms)<QUIET_SETTLE_TICKS)return false;
+        quiet_anchor_event=adc_event & ~1u;
+        quiet_state=2u;return false;
+    }
+    uint32_t generation=adc_event & ~1u;
+    return (uint32_t)(generation-quiet_anchor_event)>=6u;
+}
+static void Quiet_Record(uint32_t n);
+
 static void Scope_Wave_Task(void)
 {
-    if(!ui_complete || !TFT_Idle()) return;
+    if(!ui_complete || !TFT_Idle()) {Quiet_Reset();return;}
     uint32_t now=HAL_GetTick();
     if(frame_stage==0u) {
         uint32_t rate=scope_adc_mode?scope_timer_rate_sps:adc_rate_sps,n=0u;
         bool due=(uint32_t)(now-frame_last_ms)>=FRAME_INTERVAL_MS;
         bool single_capture=single_ready;
+        bool fast_due=!scope_adc_mode && scope_running && due &&
+            adc_test_status==1u && rate>=9000000u && rate<=10500000u &&
+            !Scope_SingleActive();
+        if(!fast_due) {Quiet_Reset();quiet_clean_done=false;}
         if(single_ready) {
             if(adc_test_status!=1u) Scope_SingleStop(4u);
             else {
@@ -1353,10 +1457,27 @@ static void Scope_Wave_Task(void)
         } else if(Scope_SingleActive()) {
             if(control_dirty) Scope_StartText();
             return;
+        } else if(fast_due) {
+            /* Keep periodic self-clean, but never interrupt a quiet window
+             * and never allow repeated cleaning to starve the next capture. */
+            if(quiet_state==0u && !quiet_clean_done && Scope_SelfClean(now)) {
+                quiet_clean_done=true;return;
+            }
+            /* Prioritize this capture over further self-clean/text transfers.
+             * No new TFT job may be submitted until the fresh half is copied. */
+            if(!Quiet_Ready(now))return;
+            uint32_t rejected_before=scope_snapshot_rejected;
+            n=Scope_Snapshot();
+            uint32_t rejected=scope_snapshot_rejected-rejected_before;
+            quiet_rejected+=rejected;
+            if(noise_test_status==1u)noise_quiet.rejected_count+=rejected;
+            if(!n)return; /* retry a later complete half, no blocking wait */
+            Quiet_Reset();quiet_clean_done=false;
+            ++quiet_frames;
+            Quiet_Record(n); /* same raw snapshot used by Scope_Analyze */
         } else if(Scope_SelfClean(now)) {
             return; /* queued one strip; resume normal acquisition/render next idle */
-        } else if(scope_running && due && adc_test_status==1u &&
-           (scope_adc_mode?rate!=0u:(rate>=9000000u && rate<=10500000u))) {
+        } else if(scope_adc_mode && scope_running && due && adc_test_status==1u && rate!=0u) {
             n=(scope_adc_mode && scope_tdiv_applied_ns>=ROLL_MIN_TDIV_NS)?Scope_RollSnapshot():Scope_Snapshot();
         }
         if(n) {
@@ -1372,6 +1493,7 @@ static void Scope_Wave_Task(void)
             scope_frequency_method=scope_cross_frequency_hz=0u;
             scope_fft_peak_hz=scope_fft_quality_permille=0u;
             scope_fft_second_hz=scope_fft_ratio_permille=scope_fft_reject_mask=0u;
+            scope_nyquist_status=scope_nyquist_candidate_hz=0u;
             Scope_FreqReset();scope_display_frequency_millihz=0u;
             scope_adc_diag_status=0u;
             frame_tdiv_ns=scope_tdiv_applied_ns;frame_vdiv_mv=scope_vdiv_mv;
@@ -1502,6 +1624,7 @@ static HAL_StatusTypeDef Scope_ADCConfigure(bool slow)
 }
 static bool Scope_ArmADC(bool slow)
 {
+    Quiet_Reset();quiet_clean_done=false;
     adc_event=0u; last_event=0u; last_roll_w=UINT32_MAX; adc_activity_event=0u;
     adc_rate_sps=0u; adc_block_bytes=0u; adc_samples_per_block=0u;
     adc_bad_word=0u; adc1_raw=0u; adc2_raw=slow?UINT32_MAX:0u;
@@ -1548,6 +1671,7 @@ static void Scope_Timebase_Task(void)
     uint32_t td=Scope_SelectTimebase(req);
     if(td==scope_tdiv_applied_ns) return;
     Scope_FreqReset();
+    Quiet_Reset();
     bool slow=td>FAST_MAX_TDIV_NS, was_slow=scope_adc_mode!=0u;
     if(!slow && !was_slow) {scope_tdiv_applied_ns=td;redraw_wait=true;control_dirty=true;return;}
     adc_test_status=0u; redraw_wait=true; scope_mode_error=0u;
@@ -1747,6 +1871,192 @@ static void ADC_Probe_Task(void)
         adc1_raw=word&0xfffu;adc2_raw=scope_adc_mode?UINT32_MAX:(word>>16u)&0xfffu;
     }
 }
+/* V14: copy the same completed half in both A/B phases, WITHOUT a TFT_Idle
+ * gate. This avoids systematically excluding SPI-active acquisition windows.
+ * snap_words is foreground scratch; normal rendering borrows ui_pixels only.
+ * Do not change snap[] in phase A, or disturb last_event of the normal scope. */
+static bool Noise_Copy(void)
+{
+    uint32_t event=adc_event;
+    if(!event || event==noise_last_event || scope_adc_mode ||
+       adc_test_status!=1u || adc_block_bytes!=sizeof(adc_probe_buffer)) return false;
+    noise_last_event=event;
+    uint32_t half=event&1u, before=ADC_Remaining();
+    if(!ADC_HalfSafe(half,before)) return false;
+    __DMB();
+    for(uint32_t i=0;i<SNAP_WORDS;++i)
+        snap_words[i]=adc_probe_buffer[half*SNAP_WORDS+i];
+    __DMB();
+    uint32_t after=ADC_Remaining();
+    if(event!=adc_event || !ADC_HalfSafe(half,after) || after>before ||
+       adc_test_status!=1u) return false;
+    for(uint32_t i=0;i<SNAP_WORDS;++i)
+        if(snap_words[i]&0xf000f000u) return false;
+    return true;
+}
+
+static bool Noise_Active(void)
+{
+    return noise_test_status>=1u && noise_test_status<=3u;
+}
+
+static bool Noise_ADCReady(void)
+{
+    return adc_test_status==1u && scope_adc_mode==0u && adc_rate_status==2u &&
+        adc_rate_sps>=9900000u && adc_rate_sps<=10100000u &&
+        scope_tdiv_ns==2000u && scope_tdiv_applied_ns==2000u &&
+        scope_vdiv_mv==500u && scope_running && !Scope_SingleActive() &&
+        scope_vref_mv>=1000u && scope_vref_mv<=3600u;
+}
+
+static void Noise_BeginPhase(uint32_t now, bool on)
+{
+    volatile NoiseResult *r=on?&noise_on:&noise_off;
+    *r=(NoiseResult){0};
+    noise_totals=(NoiseTotals){0};
+    Quiet_Reset();quiet_clean_done=false;
+    if(on) {noise_quiet=(NoiseResult){0};quiet_totals=(NoiseTotals){0};}
+    noise_phase_ms=now;noise_next_slot=NOISE_INTERVAL_MS;
+    noise_pending_slot=0u;noise_last_event=adc_event;
+    TFT_Stats st=TFT_GetStats();
+    noise_jobs_start=st.jobs_done;noise_bytes_start=st.pixel_bytes;
+    noise_elapsed_ms=0u;scope_render_enable=on?1u:0u;
+    noise_test_status=on?1u:3u;
+}
+
+/* One integer-exact variance numerator per unmodified 4096-sample window.
+ * RMS is the pooled within-window AC RMS, not DC+AC RMS and not ENOB.
+ * Offset/gain are not corrected. Use nominal/configured VREF consistently. */
+static void Noise_Accumulate(volatile NoiseResult *r, NoiseTotals *tot, bool busy)
+{
+    uint32_t lo=4095u,hi=0u,sum1=0u,sum2=0u;
+    uint64_t sumsq=0u;
+    for(uint32_t i=0;i<SNAP_WORDS;++i) {
+        uint32_t a=snap_words[i]&0xfffu,b=(snap_words[i]>>16u)&0xfffu;
+        if(a<lo)lo=a;
+        if(b<lo)lo=b;
+        if(a>hi)hi=a;
+        if(b>hi)hi=b;
+        sum1+=a;sum2+=b;
+        sumsq+=(uint64_t)a*a+(uint64_t)b*b;
+    }
+    uint64_t sum=(uint64_t)sum1+sum2;
+    uint64_t var_num=(uint64_t)SNAP_SAMPLES*sumsq-sum*sum;
+    uint32_t uv=(uint32_t)(((uint64_t)(hi-lo)*noise_ref*1000u+2047u)/4095u);
+    uint32_t n=r->frame_count+1u;
+    tot->vpp+=uv;tot->var+=var_num;
+    tot->sum1+=sum1;tot->sum2+=sum2;
+    if(uv>r->max_vpp_uv)r->max_vpp_uv=uv;
+    if(uv>NOISE_SPIKE_UV)++r->spike_count;
+    if(uv>NOISE_BIG_SPIKE_UV)++r->big_spike_count;
+    if(busy)++r->busy_frames;
+    r->avg_vpp_uv=(uint32_t)((tot->vpp+n/2u)/n);
+    uint64_t pairs=(uint64_t)n*SNAP_WORDS;
+    r->avg_adc1_mcode=(uint32_t)((tot->sum1*1000u+pairs/2u)/pairs);
+    r->avg_adc2_mcode=(uint32_t)((tot->sum2*1000u+pairs/2u)/pairs);
+    double sigma=sqrt((double)tot->var/(double)n)/SNAP_SAMPLES;
+    r->rms_noise_uv=(uint32_t)(sigma*noise_ref*1000.0/4095.0+0.5);
+    r->frame_count=n;
+}
+
+static void Noise_UpdateTraffic(volatile NoiseResult *r)
+{
+    TFT_Stats st=TFT_GetStats();
+    r->tft_jobs=st.jobs_done-noise_jobs_start;
+    r->tft_pixel_bytes=st.pixel_bytes-noise_bytes_start;
+}
+
+/* During A, collect actual quiet RUN captures in a separate result.
+ * This result uses render-driven cadence, not the raw 31 ms schedule.
+ * busy_frames is zero by construction; missed_slots is not applicable. */
+static void Quiet_Record(uint32_t n)
+{
+    if(noise_test_status!=1u || n!=SNAP_SAMPLES || scope_adc_mode)return;
+    Noise_Accumulate(&noise_quiet,&quiet_totals,false);
+    Noise_UpdateTraffic(&noise_quiet);
+}
+
+static void Noise_FinishPhase(volatile NoiseResult *r)
+{
+    uint32_t expected=NOISE_TEST_MS/NOISE_INTERVAL_MS;
+    if(noise_pending_slot<expected)r->missed_slots+=expected-noise_pending_slot;
+    Noise_UpdateTraffic(r);
+    if(r==&noise_on)Noise_UpdateTraffic(&noise_quiet);
+    ++noise_result_seq;
+}
+
+static void Noise_End(uint32_t error)
+{
+    /* A drains to a frame boundary before B. The renderer is therefore safe
+     * to resume without invalidating its borrowed pixels or old plot model. */
+    Quiet_Reset();quiet_clean_done=false;
+    noise_test_error=error;
+    scope_render_enable=1u;
+    noise_test_status=error?5u:4u;
+    Scope_ControlsInit();
+    single_press_active=single_long_handled=false;
+    control_dirty=true;
+    ++noise_result_seq;
+}
+
+static void Noise_TestTask(void)
+{
+    uint32_t now=HAL_GetTick(),cmd=noise_test_start;
+    if(cmd)noise_test_start=0u;
+    if(!Noise_Active()) {
+        if(cmd!=1u)return;
+        if(!Noise_ADCReady() || !ui_complete || !TFT_Ready()) {
+            noise_test_error=1u;noise_test_status=5u;return;
+        }
+        noise_off=(NoiseResult){0};
+        noise_test_error=0u;noise_ref=scope_vref_mv;
+        Noise_BeginPhase(now,true);
+        return;
+    }
+    if(cmd==2u) {Noise_End(4u);return;}
+    if(!Noise_ADCReady() || scope_vref_mv!=noise_ref) {Noise_End(2u);return;}
+    if(!TFT_Ready()) {Noise_End(3u);return;}
+    if(noise_test_status==2u) {
+        /* Main loop finishes the current render frame and drains the queue;
+         * no new frame or self-clean is started while in this state. */
+        if(frame_stage==0u && TFT_Idle()) Noise_BeginPhase(now,false);
+        else if((uint32_t)(now-noise_phase_ms)>=NOISE_DRAIN_MS)Noise_End(3u);
+        return;
+    }
+    bool on=noise_test_status==1u;
+    volatile NoiseResult *r=on?&noise_on:&noise_off;
+    uint32_t elapsed=now-noise_phase_ms;
+    noise_elapsed_ms=elapsed<NOISE_TEST_MS?elapsed:NOISE_TEST_MS;
+    if(elapsed>=NOISE_TEST_MS) {
+        Noise_FinishPhase(r);
+        if(on) {Quiet_Reset();noise_phase_ms=now;noise_test_status=2u;}
+        else Noise_End(0u);
+        return;
+    }
+    if(elapsed<noise_next_slot)return;
+    /* At most one attempt per slot; do not catch up with burst sampling. */
+    uint32_t slot=elapsed/NOISE_INTERVAL_MS;
+    r->missed_slots+=slot-noise_pending_slot-1u;
+    noise_pending_slot=slot;noise_next_slot=(slot+1u)*NOISE_INTERVAL_MS;
+    bool busy=!TFT_Idle(); /* queue/driver busy proxy, not proof of SCK edges */
+    if(!Noise_Copy()) {++r->rejected_count;++noise_result_seq;return;}
+    Noise_Accumulate(r,&noise_totals,busy);
+    Noise_UpdateTraffic(r);
+    if(!on) {
+        /* TFT is frozen but all original voltage/FRQ/Nyquist calculations
+         * remain live. No queue submission and no extra IRQ. */
+        for(uint32_t i=0;i<SNAP_WORDS;++i) {
+            snap[2u*i]=(uint16_t)(snap_words[i]&0xfffu);
+            snap[2u*i+1u]=(uint16_t)((snap_words[i]>>16u)&0xfffu);
+        }
+        saved_n=SNAP_SAMPLES;saved_rate=adc_rate_sps;frame_valid=1u;
+        Scope_Analyze(saved_n,saved_rate);
+        Scope_FreqUpdate(false);Scope_DualDiag(saved_n,saved_rate,now);
+        frame_last_ms=now;redraw_wait=false;
+    }
+    ++noise_result_seq;
+}
+
 /* USER CODE END 0 */
 
 /**
@@ -1790,8 +2100,9 @@ int main(void)
   ADC_RateClockInit();
   Scope_ControlsInit();
   UI_BuildGrid();
-  HAL_TIM_PWM_Start(&htim3, TIM_CHANNEL_1);
-  HAL_TIM_Base_Start_IT(&htim7);
+ // HAL_TIM_PWM_Start(&htim3, TIM_CHANNEL_1);
+  // HAL_TIM_Base_Start_IT(&htim7);
+  HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, GPIO_PIN_SET);
   TFT_Config tft = {
       .spi = &hspi1,
       .cs = {TFT_CS_GPIO_Port, TFT_CS_Pin},
@@ -1811,14 +2122,24 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
-    Scope_ControlsTask();
     ADC_Probe_Task();
-    TFT_Task();
-    Scope_UI_Task();
-    Scope_Timebase_Task();
-    // Scope_AutoTask(HAL_GetTick()); /* Temporary ADC isolation test */
-    Scope_SingleTask();
-    Scope_Wave_Task();
+    /* Service all already-queued transfers before the silent B phase. */
+    if(noise_test_status!=3u) TFT_Task();
+    Noise_TestTask();
+    if(!Noise_Active()) {
+        Scope_ControlsTask();
+        Scope_UI_Task();
+        Scope_Timebase_Task();
+        // Scope_AutoTask(HAL_GetTick()); /* Temporary ADC isolation test */
+        Scope_SingleTask();
+        Scope_Wave_Task();
+    } else if(noise_test_status==1u ||
+              (noise_test_status==2u && frame_stage!=0u)) {
+        /* A = normal renderer. Drain = finish only the already-started frame. */
+        Scope_Wave_Task();
+    }
+    /* B: no TFT_Task, UI, self-clean, or waveform/text submission.
+     * ADC_Probe_Task and Noise_TestTask continue in the foreground. */
     /* Future application tasks can run here, independent of TFT DMA. */
     ++loop_count;
     tft_stats = TFT_GetStats();
@@ -2104,7 +2425,7 @@ static void MX_SPI1_Init(void)
   hspi1.Init.CLKPolarity = SPI_POLARITY_LOW;
   hspi1.Init.CLKPhase = SPI_PHASE_1EDGE;
   hspi1.Init.NSS = SPI_NSS_SOFT;
-  hspi1.Init.BaudRatePrescaler = SPI_BAUDRATEPRESCALER_2;
+  hspi1.Init.BaudRatePrescaler = SPI_BAUDRATEPRESCALER_8; /* same as last V14 test */
   hspi1.Init.FirstBit = SPI_FIRSTBIT_MSB;
   hspi1.Init.TIMode = SPI_TIMODE_DISABLE;
   hspi1.Init.CRCCalculation = SPI_CRCCALCULATION_DISABLE;
@@ -2150,7 +2471,7 @@ static void MX_TIM3_Init(void)
   htim3.Instance = TIM3;
   htim3.Init.Prescaler = 0;
   htim3.Init.CounterMode = TIM_COUNTERMODE_UP;
-  htim3.Init.Period = 50;
+  htim3.Init.Period = 49;
   htim3.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
   htim3.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
   if (HAL_TIM_Base_Init(&htim3) != HAL_OK)
@@ -2317,7 +2638,7 @@ static void MX_GPIO_Init(void)
 /* USER CODE BEGIN 4 */
 void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim){
 	if(htim -> Instance == TIM7){
-		GPIOC->ODR ^= (1U << 13);
+		//GPIOC->ODR ^= (1U << 13);
 	}
 }
 /* USER CODE END 4 */
