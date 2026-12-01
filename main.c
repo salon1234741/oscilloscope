@@ -2130,7 +2130,7 @@ int main(void)
         Scope_ControlsTask();
         Scope_UI_Task();
         Scope_Timebase_Task();
-        // Scope_AutoTask(HAL_GetTick()); /* Temporary ADC isolation test */
+        Scope_AutoTask(HAL_GetTick()); /* Temporary ADC isolation test */
         Scope_SingleTask();
         Scope_Wave_Task();
     } else if(noise_test_status==1u ||
