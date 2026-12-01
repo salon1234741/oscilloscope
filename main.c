@@ -2,7 +2,7 @@
 /**
   ******************************************************************************
   * @file           : main.c
-  * @brief          : Main program body
+  * @brief          : V17 - slow quiet acquisition and crossing validation
   ******************************************************************************
   * @attention
   *
@@ -68,6 +68,10 @@ _Static_assert(UI_FONT_W > 0 && UI_FONT_H > 0, "Invalid font dimensions");
 #define FREQ_RESET_PERCENT 2u
 #define FREQ_MIN_PERIOD_FAST 2.4f /* experimental high-frequency crossing limit */
 #define FREQ_MIN_PERIOD_SLOW 3.0f
+/* V17: period consistency gate for slow crossing and Auto Setup.
+ * Keep the existing 32-code amplitude gate and fast FFT path unchanged. */
+#define CROSS_MIN_INTERVALS 2u
+#define CROSS_MAX_JITTER_PERMILLE 200u
 #define FFT_MAX_N          2048u
 #define FFT_MIN_N          128u
 #define FFT_SWITCH_HZ      1500000u
@@ -151,6 +155,9 @@ static uint32_t freq_avg_head, freq_avg_method;
 static uint64_t freq_avg_sum;
 /* 0=invalid, 1=crossing, 2=FFT, 3=FFT rejected. Diagnostics in Hz. */
 volatile uint32_t scope_frequency_method, scope_cross_frequency_hz;
+/* Read-only crossing diagnostics; jitter = worst interval deviation/mean. */
+volatile uint32_t scope_cross_intervals, scope_cross_jitter_permille;
+volatile uint32_t scope_cross_consistent;
 volatile uint32_t scope_fft_peak_hz, scope_fft_quality_permille;
 /* FFT diagnostics: power ratio x1000 (999999 = capped/no competitor).
  * Reject bitmask: 1=length/rate, 2=peak invalid, 4=energy, 8=ratio,
@@ -285,6 +292,9 @@ volatile NoiseResult noise_on, noise_off, noise_quiet;
  * 0=idle, 1=settling, 2=waiting for fresh complete DMA half. */
 volatile uint32_t quiet_state, quiet_frames, quiet_rejected;
 static uint32_t quiet_start_ms, quiet_anchor_event;
+/* V17: separate counts; V15 dual-ADC noise test retains its original meaning. */
+volatile uint32_t slow_quiet_frames, slow_quiet_rejected;
+static uint32_t quiet_anchor_word;
 static bool quiet_clean_done; /* allow at most one pre-capture self-clean */
 typedef struct { uint64_t vpp, var, sum1, sum2; } NoiseTotals;
 static NoiseTotals noise_totals, quiet_totals;
@@ -812,6 +822,21 @@ static void Scope_DualDiag(uint32_t n, uint32_t rate, uint32_t now)
     ++scope_adc_diag_seq; /* publish last; don't reset fields on every frame */
 }
 
+static bool Scope_CrossConsistency(uint32_t intervals, float period,
+                                   float shortest, float longest)
+{
+    scope_cross_intervals=intervals;
+    scope_cross_jitter_permille=0u;
+    scope_cross_consistent=0u;
+    if(!intervals || !(period>0.0f)) return false;
+    float deviation=fmaxf(fabsf(shortest-period),fabsf(longest-period));
+    float jitter=1000.0f*deviation/period;
+    scope_cross_jitter_permille=(uint32_t)fminf(4294967040.0f,jitter+0.5f);
+    scope_cross_consistent=(intervals>=CROSS_MIN_INTERVALS &&
+        jitter<=(float)CROSS_MAX_JITTER_PERMILLE)?1u:0u;
+    return scope_cross_consistent!=0u;
+}
+
 static void Scope_Analyze(uint32_t n, uint32_t rate)
 {
     uint32_t ref=scope_vref_mv, center=0u, div=scope_vdiv_mv;
@@ -843,6 +868,7 @@ static void Scope_Analyze(uint32_t n, uint32_t rate)
     scope_clipped=(mn<=1u || mx>=4094u);
     scope_frequency_valid=0u; scope_duty_valid=0u; scope_frequency_hz=0u; scope_frequency_millihz=0u; scope_duty_permille=0u;
     scope_frequency_method=0u;scope_cross_frequency_hz=0u;
+    scope_cross_intervals=scope_cross_jitter_permille=scope_cross_consistent=0u;
     scope_fft_peak_hz=0u;scope_fft_quality_permille=0u;
     scope_fft_second_hz=scope_fft_ratio_permille=scope_fft_reject_mask=0u;
     scope_nyquist_status=scope_nyquist_candidate_hz=0u;
@@ -858,6 +884,7 @@ static void Scope_Analyze(uint32_t n, uint32_t rate)
         bool rise_armed=snap[0]<=mid-h, fall_armed=snap[0]>=mid+h;
         float first=0.0f, last=0.0f, fall=0.0f, high_sum=0.0f, duty_period=0.0f;
         uint32_t edges=0u, duty_cycles=0u; bool have_fall=false;
+        float shortest=1.0e30f,longest=0.0f;
         for(uint32_t i=1u;i<n;++i) {
             uint32_t a=snap[i-1u], b=snap[i];
             if(b<=mid-h) rise_armed=true;
@@ -866,8 +893,13 @@ static void Scope_Analyze(uint32_t n, uint32_t rate)
                 float t=(float)(i-1u)+(float)(mid-a)/(float)(b-a);
                 if (!roll && !trigger_found && i-1u+span<n) { trigger=i-1u; trigger_frac=t-(float)(i-1u); trigger_found=true; }
                 if(!edges) first=t;
-                else if(have_fall && fall>last && fall<t) {
-                    high_sum+=fall-last; duty_period+=t-last; ++duty_cycles;
+                else {
+                    float interval=t-last;
+                    if(interval<shortest) shortest=interval;
+                    if(interval>longest) longest=interval;
+                    if(have_fall && fall>last && fall<t) {
+                        high_sum+=fall-last; duty_period+=interval; ++duty_cycles;
+                    }
                 }
                 last=t; ++edges; have_fall=false; rise_armed=false;
             }
@@ -883,7 +915,9 @@ static void Scope_Analyze(uint32_t n, uint32_t rate)
             double cross_freq=actual_rate/(double)period;
             double freq=cross_freq;
             scope_cross_frequency_hz=(uint32_t)(cross_freq+0.5);
+            bool consistent=Scope_CrossConsistency(edges-1u,period,shortest,longest);
             bool valid=period >= (scope_adc_mode ? FREQ_MIN_PERIOD_SLOW : FREQ_MIN_PERIOD_FAST);
+            if(scope_adc_mode && !consistent) valid=false;
             if(!scope_adc_mode && cross_freq>=FFT_SWITCH_HZ) {
                 /* Do not fall back to a misleading crossing estimate when the
                  * spectral result is ambiguous. FFT uses only the copied snap. */
@@ -1199,10 +1233,10 @@ static void Scope_AutoTask(uint32_t now)
         scope_tdiv_ns=auto_old_tdiv;scope_auto_status=5u;control_dirty=true;return;
     }
     if(!scope_running) {Scope_AutoCancel();return;}
-    /* Allow two screen durations plus margin for rendering and ADC start.
-     * HAL_GetTick subtraction also works over the 32-bit tick wrap. */
+    /* V17: up to three fresh roll windows plus one screen margin. The
+     * normal roll display is not slowed by this Auto Setup-only timeout. */
     uint32_t td=auto_scan_ns[scope_auto_step];
-    uint32_t timeout=2500u+(uint32_t)((uint64_t)td*24u/1000000ull);
+    uint32_t timeout=2500u+(uint32_t)((uint64_t)td*48u/1000000ull);
     if((uint32_t)(now-auto_stage_ms)>=timeout) Scope_AutoNext(now);
 }
 
@@ -1238,6 +1272,9 @@ static void Scope_AutoOnCapture(uint32_t n,uint32_t now)
     auto_have_vpp=true;auto_last_vpp=scope_vpp_mv;
     ++auto_capture_count;
     uint64_t f=scope_frequency_valid?scope_frequency_millihz:0u;
+    /* Auto Setup never trusts an inconsistent crossing estimate, even in
+     * dual mode. The FFT validation thresholds are unchanged. */
+    if(scope_frequency_method==1u && !scope_cross_consistent) f=0u;
     /* Require more samples per period in the slower mode. This is only
      * a sanity check; software cannot rule out aliasing above Nyquist. */
     if(scope_adc_mode && f && (uint64_t)f*8u>(uint64_t)scope_timer_rate_sps*1000u) f=0u;
@@ -1433,6 +1470,27 @@ static bool Quiet_Ready(uint32_t now)
     uint32_t generation=adc_event & ~1u;
     return (uint32_t)(generation-quiet_anchor_event)>=6u;
 }
+/* V17: Auto Setup roll scans wait for a complete fresh screen behind the
+ * DMA guard, rather than three entire slow DMA halves. No pause of ADC or
+ * busy wait. Normal manual roll keeps its previous continuous display. */
+static bool Quiet_RollReady(uint32_t now)
+{
+    if(!TFT_Idle() || !timer_ticks) {Quiet_Reset();return false;}
+    if(quiet_state==0u) {
+        quiet_start_ms=now;quiet_state=1u;return false;
+    }
+    if(quiet_state==1u) {
+        if((uint32_t)(now-quiet_start_ms)<QUIET_SETTLE_TICKS)return false;
+        if(!Scope_SingleHead(&quiet_anchor_word))return false;
+        quiet_state=2u;return false;
+    }
+    uint32_t head;
+    if(!Scope_SingleHead(&head))return false;
+    uint64_t den=(uint64_t)timer_ticks*1000000000ull;
+    uint32_t n=(uint32_t)(((uint64_t)TIM6_CLOCK_HZ*scope_tdiv_applied_ns*12u+den/2u)/den);
+    if(n<2u || n>SNAP_WORDS)return false;
+    return (uint32_t)(head-quiet_anchor_word)>=n+ROLL_GUARD_WORDS;
+}
 static void Quiet_Record(uint32_t n);
 
 static void Scope_Wave_Task(void)
@@ -1446,7 +1504,11 @@ static void Scope_Wave_Task(void)
         bool fast_due=!scope_adc_mode && scope_running && due &&
             adc_test_status==1u && rate>=9000000u && rate<=10500000u &&
             !Scope_SingleActive();
-        if(!fast_due) {Quiet_Reset();quiet_clean_done=false;}
+        bool slow_roll=scope_adc_mode && scope_tdiv_applied_ns>=ROLL_MIN_TDIV_NS;
+        bool slow_due=scope_adc_mode && scope_running && due &&
+            adc_test_status==1u && rate!=0u && !Scope_SingleActive() &&
+            (!slow_roll || scope_auto_status==1u);
+        if(!fast_due && !slow_due) {Quiet_Reset();quiet_clean_done=false;}
         if(single_ready) {
             if(adc_test_status!=1u) Scope_SingleStop(4u);
             else {
@@ -1475,6 +1537,17 @@ static void Scope_Wave_Task(void)
             Quiet_Reset();quiet_clean_done=false;
             ++quiet_frames;
             Quiet_Record(n); /* same raw snapshot used by Scope_Analyze */
+        } else if(slow_due) {
+            if(quiet_state==0u && !quiet_clean_done && Scope_SelfClean(now)) {
+                quiet_clean_done=true;return;
+            }
+            if(!(slow_roll?Quiet_RollReady(now):Quiet_Ready(now)))return;
+            uint32_t rejected_before=scope_snapshot_rejected;
+            n=slow_roll?Scope_RollSnapshot():Scope_Snapshot();
+            slow_quiet_rejected+=scope_snapshot_rejected-rejected_before;
+            if(!n)return;
+            Quiet_Reset();quiet_clean_done=false;
+            ++slow_quiet_frames;
         } else if(Scope_SelfClean(now)) {
             return; /* queued one strip; resume normal acquisition/render next idle */
         } else if(scope_adc_mode && scope_running && due && adc_test_status==1u && rate!=0u) {
@@ -1491,6 +1564,7 @@ static void Scope_Wave_Task(void)
             saved_n=0;frame_valid=0;redraw_wait=false;
             scope_frequency_valid=scope_duty_valid=0;scope_capture_samples=0;
             scope_frequency_method=scope_cross_frequency_hz=0u;
+            scope_cross_intervals=scope_cross_jitter_permille=scope_cross_consistent=0u;
             scope_fft_peak_hz=scope_fft_quality_permille=0u;
             scope_fft_second_hz=scope_fft_ratio_permille=scope_fft_reject_mask=0u;
             scope_nyquist_status=scope_nyquist_candidate_hz=0u;
@@ -2100,7 +2174,7 @@ int main(void)
   ADC_RateClockInit();
   Scope_ControlsInit();
   UI_BuildGrid();
- // HAL_TIM_PWM_Start(&htim3, TIM_CHANNEL_1);
+  HAL_TIM_PWM_Start(&htim3, TIM_CHANNEL_1);
   // HAL_TIM_Base_Start_IT(&htim7);
   HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, GPIO_PIN_SET);
   TFT_Config tft = {
@@ -2130,7 +2204,7 @@ int main(void)
         Scope_ControlsTask();
         Scope_UI_Task();
         Scope_Timebase_Task();
-        Scope_AutoTask(HAL_GetTick()); /* Temporary ADC isolation test */
+        Scope_AutoTask(HAL_GetTick()); /* V17: re-enable validated Auto Setup */
         Scope_SingleTask();
         Scope_Wave_Task();
     } else if(noise_test_status==1u ||
@@ -2469,9 +2543,9 @@ static void MX_TIM3_Init(void)
 
   /* USER CODE END TIM3_Init 1 */
   htim3.Instance = TIM3;
-  htim3.Init.Prescaler = 0;
+  htim3.Init.Prescaler = 499;
   htim3.Init.CounterMode = TIM_COUNTERMODE_UP;
-  htim3.Init.Period = 49;
+  htim3.Init.Period = 49999;
   htim3.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
   htim3.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
   if (HAL_TIM_Base_Init(&htim3) != HAL_OK)
@@ -2494,7 +2568,7 @@ static void MX_TIM3_Init(void)
     Error_Handler();
   }
   sConfigOC.OCMode = TIM_OCMODE_PWM1;
-  sConfigOC.Pulse = 25;
+  sConfigOC.Pulse = 25000;
   sConfigOC.OCPolarity = TIM_OCPOLARITY_HIGH;
   sConfigOC.OCFastMode = TIM_OCFAST_DISABLE;
   if (HAL_TIM_PWM_ConfigChannel(&htim3, &sConfigOC, TIM_CHANNEL_1) != HAL_OK)
