@@ -2,7 +2,7 @@
 /**
   ******************************************************************************
   * @file           : main.c
-  * @brief          : V17 - slow quiet acquisition and crossing validation
+  * @brief          : V18 - independent Single Shot analysis and display windows
   ******************************************************************************
   * @attention
   *
@@ -89,6 +89,9 @@ _Static_assert(UI_FONT_W > 0 && UI_FONT_H > 0, "Invalid font dimensions");
 #define SINGLE_CHUNK_WORDS 512u
 #define SINGLE_GUARD_WORDS 8u
 #define SINGLE_MIN_CODES   32u
+/* V18: acquire real, contiguous samples for a full FFT even at 2 us/div. */
+#define SINGLE_FAST_MIN_SAMPLES FFT_MAX_N
+_Static_assert(SINGLE_FAST_MIN_SAMPLES <= SNAP_SAMPLES, "Single Shot buffer too small");
 /* Temporary A/B DC noise experiment. Same scheduled sampling in both phases. */
 #define NOISE_TEST_MS       60000u
 #define NOISE_INTERVAL_MS   31u
@@ -159,6 +162,7 @@ volatile uint32_t scope_frequency_method, scope_cross_frequency_hz;
 volatile uint32_t scope_cross_intervals, scope_cross_jitter_permille;
 volatile uint32_t scope_cross_consistent;
 volatile uint32_t scope_fft_peak_hz, scope_fft_quality_permille;
+volatile uint32_t scope_fft_length; /* actual FFT points, 0=no FFT */
 /* FFT diagnostics: power ratio x1000 (999999 = capped/no competitor).
  * Reject bitmask: 1=length/rate, 2=peak invalid, 4=energy, 8=ratio,
  * 16=below band, 32=above band, 64=ambiguous Nyquist bin.
@@ -206,6 +210,7 @@ static char last_header[6][24], last_footer[6][24];
 static uint8_t text_valid[12], text_color_sel[12];
 static uint8_t text_index, text_frames;
 static uint32_t saved_n, saved_rate, last_roll_w = UINT32_MAX;
+static uint32_t saved_shot_span; /* 0=ordinary RUN; otherwise frozen display count */
 static uint16_t grid_rows[8][SCOPE_W];
 static uint8_t grid_row_id[PLOT_H];
 /* One tile at a time. Patches use non-overlapping rectangles; all borrowed pixel
@@ -227,8 +232,11 @@ typedef struct {uint8_t raw, stable; uint32_t changed;} ScopeButton;
 static ScopeButton enc_button, run_button;
 static bool control_dirty;
 /* Single Shot: 0=idle, 1=armed, 2=collecting, 3=captured,
- * 4=acquisition fault or lost DMA history. Only one extra sample window. */
+ * 4=acquisition fault or lost DMA history. V18: a longer contiguous
+ * fast record is retained for analysis; the display starts at the original trigger. */
 volatile uint32_t scope_single_status, scope_single_trigger_code;
+volatile uint32_t scope_single_view_samples; /* requested visible samples in this shot */
+volatile uint32_t scope_single_analysis_samples; /* completed analysis record, 0 until ready */
 static uint16_t single_samples[SNAP_SAMPLES];
 static uint32_t single_cursor, single_target, single_count, single_rate;
 static uint32_t single_press_ms;
@@ -636,6 +644,7 @@ static bool Scope_FFTFrequency(uint32_t n, uint32_t rate, double *frequency)
     uint32_t len=FFT_MAX_N;
     while(len>n) len>>=1u;
     if(len<FFT_MIN_N || !rate) {scope_fft_reject_mask=1u;return false;}
+    scope_fft_length=len;
     uint32_t sum=0u;
     for(uint32_t i=0;i<len;++i) sum+=snap[i];
     float mean=(float)sum/(float)len;
@@ -837,7 +846,10 @@ static bool Scope_CrossConsistency(uint32_t intervals, float period,
     return scope_cross_consistent!=0u;
 }
 
-static void Scope_Analyze(uint32_t n, uint32_t rate)
+/* shot_span=0 keeps the V17 RUN/roll behavior. For a shot, voltage stats
+ * and drawing use its first shot_span real samples (pre-edge + trigger).
+ * FRQ/PER and crossing-based duty use the complete contiguous record. */
+static void Scope_Analyze(uint32_t n, uint32_t rate, uint32_t shot_span)
 {
     uint32_t ref=scope_vref_mv, center=0u, div=scope_vdiv_mv;
     if (ref < 1000u || ref > 3600u) ref=3300u;
@@ -853,9 +865,14 @@ static void Scope_Analyze(uint32_t n, uint32_t rate)
     if (span < 2u) span=2u;
     uint32_t full_span=span;
     if (span > n) span=n;
+    if(shot_span) {
+        span=shot_span<n?shot_span:n;
+        full_span=span;
+    }
+    uint32_t voltage_n=shot_span?span:n;
     uint16_t mn=4095u, mx=0u;
     uint32_t sum=0u; uint64_t sumsq=0u;
-    for (uint32_t i=0; i<n; ++i) {
+    for (uint32_t i=0; i<voltage_n; ++i) {
         uint32_t v=snap[i];
         if (v<mn) mn=(uint16_t)v;
         if (v>mx) mx=(uint16_t)v;
@@ -863,13 +880,19 @@ static void Scope_Analyze(uint32_t n, uint32_t rate)
     }
     scope_min_mv=Code_mV(mn,ref); scope_max_mv=Code_mV(mx,ref);
     scope_vpp_mv=Code_mV(mx-mn,ref);
-    scope_avg_mv=(uint32_t)(((uint64_t)sum*ref + (uint64_t)n*4095u/2u)/((uint64_t)n*4095u));
-    scope_rms_mv=(uint32_t)(sqrtf((float)sumsq/(float)n)*(float)ref/4095.0f+0.5f);
+    scope_avg_mv=(uint32_t)(((uint64_t)sum*ref + (uint64_t)voltage_n*4095u/2u)/((uint64_t)voltage_n*4095u));
+    scope_rms_mv=(uint32_t)(sqrtf((float)sumsq/(float)voltage_n)*(float)ref/4095.0f+0.5f);
     scope_clipped=(mn<=1u || mx>=4094u);
+    /* Crossing gate uses the full analysis window, without changing the
+     * published voltage statistics of the visible part of the shot. */
+    for(uint32_t i=voltage_n;i<n;++i) {
+        if(snap[i]<mn) mn=snap[i];
+        if(snap[i]>mx) mx=snap[i];
+    }
     scope_frequency_valid=0u; scope_duty_valid=0u; scope_frequency_hz=0u; scope_frequency_millihz=0u; scope_duty_permille=0u;
     scope_frequency_method=0u;scope_cross_frequency_hz=0u;
     scope_cross_intervals=scope_cross_jitter_permille=scope_cross_consistent=0u;
-    scope_fft_peak_hz=0u;scope_fft_quality_permille=0u;
+    scope_fft_peak_hz=0u;scope_fft_quality_permille=0u;scope_fft_length=0u;
     scope_fft_second_hz=scope_fft_ratio_permille=scope_fft_reject_mask=0u;
     scope_nyquist_status=scope_nyquist_candidate_hz=0u;
     uint32_t trigger=0u; bool trigger_found=false;
@@ -891,7 +914,7 @@ static void Scope_Analyze(uint32_t n, uint32_t rate)
             if(b>=mid+h) fall_armed=true;
             if(rise_armed && a<mid && b>=mid && b>a) {
                 float t=(float)(i-1u)+(float)(mid-a)/(float)(b-a);
-                if (!roll && !trigger_found && i-1u+span<n) { trigger=i-1u; trigger_frac=t-(float)(i-1u); trigger_found=true; }
+                if (!shot_span && !roll && !trigger_found && i-1u+span<n) { trigger=i-1u; trigger_frac=t-(float)(i-1u); trigger_found=true; }
                 if(!edges) first=t;
                 else {
                     float interval=t-last;
@@ -938,7 +961,7 @@ static void Scope_Analyze(uint32_t n, uint32_t rate)
             }
         }
     }
-    if(roll) trigger=n-span;
+    if(roll && !shot_span) trigger=n-span;
     /* Auto-center the displayed window as in the old firmware. */
     uint16_t win_min=4095u,win_max=0u;
     for(uint32_t i=trigger;i<trigger+span;++i) {
@@ -1316,6 +1339,7 @@ static bool Scope_SingleActive(void)
 static void Scope_SingleStop(uint32_t status)
 {
     scope_single_status=status;single_ready=false;single_cursor_valid=false;
+    if(status!=3u) scope_single_analysis_samples=0u;
     scope_running=0u;control_dirty=true;
 }
 static void Scope_SingleArm(void)
@@ -1328,6 +1352,7 @@ static void Scope_SingleArm(void)
     if(scope_auto_status==0u || scope_auto_status==3u) scope_auto_status=4u;
     scope_tdiv_ns=scope_tdiv_applied_ns;last_requested_tdiv=scope_tdiv_applied_ns;
     single_ready=false;single_count=0u;single_target=0u;single_rate=0u;
+    scope_single_view_samples=0u;scope_single_analysis_samples=0u;
     single_have_prev=false;single_low_seen=false;single_fixed_level=false;
     single_floor=4095u;single_level=0u;single_hyst=4u;
     scope_single_trigger_code=0u;
@@ -1336,7 +1361,8 @@ static void Scope_SingleArm(void)
      * Do not count an edge from samples acquired before arming. */
     if(frame_valid && saved_n && frame_tdiv_ns==scope_tdiv_applied_ns) {
         uint16_t lo=4095u,hi=0u;
-        for(uint32_t i=0;i<saved_n;++i) {
+        uint32_t trigger_n=saved_shot_span?saved_shot_span:saved_n;
+        for(uint32_t i=0;i<trigger_n;++i) {
             if(snap[i]<lo)lo=snap[i];
             if(snap[i]>hi)hi=snap[i];
         }
@@ -1375,6 +1401,7 @@ static void Scope_SingleSample(uint16_t v)
     if(scope_single_status==2u) {
         single_samples[single_count++]=v;
         if(single_count>=single_target) {
+            scope_single_analysis_samples=single_count;
             scope_single_status=3u;single_ready=true;
             scope_running=0u;control_dirty=true;
         }
@@ -1393,7 +1420,11 @@ static void Scope_SingleTask(void)
         uint64_t num=(uint64_t)(scope_adc_mode?TIM6_CLOCK_HZ:rate)*scope_tdiv_applied_ns*12u;
         uint64_t span=(num+den/2u)/den;
         if(span<2u || span>SNAP_SAMPLES) {Scope_SingleStop(4u);return;}
-        single_target=(uint32_t)span;single_rate=rate;
+        scope_single_view_samples=(uint32_t)span;
+        single_target=(uint32_t)span;
+        if(!scope_adc_mode && single_target<SINGLE_FAST_MIN_SAMPLES)
+            single_target=SINGLE_FAST_MIN_SAMPLES;
+        single_rate=rate;
     }
     uint32_t head;
     if(!Scope_SingleHead(&head))return;
@@ -1556,16 +1587,17 @@ static void Scope_Wave_Task(void)
         if(n) {
             if(!frame_valid) control_dirty=true;
             saved_n=n;saved_rate=rate;frame_valid=1u;redraw_wait=false;
-            Scope_Analyze(n,rate);frame_x=0;frame_stage=1u;frame_last_ms=now;
+            saved_shot_span=single_capture?scope_single_view_samples:0u;
+            Scope_Analyze(n,rate,saved_shot_span);frame_x=0;frame_stage=1u;frame_last_ms=now;
             Scope_FreqUpdate(single_capture);
             if(!single_capture) Scope_DualDiag(n,rate,now);
             Scope_AutoOnCapture(n,now);
         } else if((redraw_wait || adc_test_status!=1u) && (frame_valid || redraw_wait)) {
-            saved_n=0;frame_valid=0;redraw_wait=false;
+            saved_n=0;saved_shot_span=0u;frame_valid=0;redraw_wait=false;
             scope_frequency_valid=scope_duty_valid=0;scope_capture_samples=0;
             scope_frequency_method=scope_cross_frequency_hz=0u;
             scope_cross_intervals=scope_cross_jitter_permille=scope_cross_consistent=0u;
-            scope_fft_peak_hz=scope_fft_quality_permille=0u;
+            scope_fft_peak_hz=scope_fft_quality_permille=scope_fft_length=0u;
             scope_fft_second_hz=scope_fft_ratio_permille=scope_fft_reject_mask=0u;
             scope_nyquist_status=scope_nyquist_candidate_hz=0u;
             Scope_FreqReset();scope_display_frequency_millihz=0u;
@@ -1574,7 +1606,7 @@ static void Scope_Wave_Task(void)
             frame_x=0;frame_stage=1u;control_dirty=true;frame_last_ms=now;
         } else if(frame_valid && saved_n && frame_vdiv_mv!=scope_vdiv_mv &&
                   frame_tdiv_ns==scope_tdiv_applied_ns) {
-            Scope_Analyze(saved_n,saved_rate);frame_x=0;frame_stage=1u;control_dirty=true;
+            Scope_Analyze(saved_n,saved_rate,saved_shot_span);frame_x=0;frame_stage=1u;control_dirty=true;
             if(!scope_frequency_valid) {Scope_FreqReset();scope_display_frequency_millihz=0u;}
         } else {
             if(control_dirty) Scope_StartText();
@@ -2123,8 +2155,8 @@ static void Noise_TestTask(void)
             snap[2u*i]=(uint16_t)(snap_words[i]&0xfffu);
             snap[2u*i+1u]=(uint16_t)((snap_words[i]>>16u)&0xfffu);
         }
-        saved_n=SNAP_SAMPLES;saved_rate=adc_rate_sps;frame_valid=1u;
-        Scope_Analyze(saved_n,saved_rate);
+        saved_n=SNAP_SAMPLES;saved_rate=adc_rate_sps;frame_valid=1u;saved_shot_span=0u;
+        Scope_Analyze(saved_n,saved_rate,0u);
         Scope_FreqUpdate(false);Scope_DualDiag(saved_n,saved_rate,now);
         frame_last_ms=now;redraw_wait=false;
     }
@@ -2545,7 +2577,7 @@ static void MX_TIM3_Init(void)
   htim3.Instance = TIM3;
   htim3.Init.Prescaler = 0;
   htim3.Init.CounterMode = TIM_COUNTERMODE_UP;
-  htim3.Init.Period = 50;
+  htim3.Init.Period = 2499;
   htim3.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
   htim3.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
   if (HAL_TIM_Base_Init(&htim3) != HAL_OK)
@@ -2568,7 +2600,7 @@ static void MX_TIM3_Init(void)
     Error_Handler();
   }
   sConfigOC.OCMode = TIM_OCMODE_PWM1;
-  sConfigOC.Pulse = 25;
+  sConfigOC.Pulse = 1250;
   sConfigOC.OCPolarity = TIM_OCPOLARITY_HIGH;
   sConfigOC.OCFastMode = TIM_OCFAST_DISABLE;
   if (HAL_TIM_PWM_ConfigChannel(&htim3, &sConfigOC, TIM_CHANNEL_1) != HAL_OK)
