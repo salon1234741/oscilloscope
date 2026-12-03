@@ -2,7 +2,7 @@
 /**
   ******************************************************************************
   * @file           : main.c
-  * @brief          : V18 - independent Single Shot analysis and display windows
+  * @brief          : V19 - TIM6 conversion margin and sampling integrity validation
   ******************************************************************************
   * @attention
   *
@@ -68,8 +68,8 @@ _Static_assert(UI_FONT_W > 0 && UI_FONT_H > 0, "Invalid font dimensions");
 #define FREQ_RESET_PERCENT 2u
 #define FREQ_MIN_PERIOD_FAST 2.4f /* experimental high-frequency crossing limit */
 #define FREQ_MIN_PERIOD_SLOW 3.0f
-/* V17: period consistency gate for slow crossing and Auto Setup.
- * Keep the existing 32-code amplitude gate and fast FFT path unchanged. */
+/* V19: require consistent periods for BOTH ordinary crossing paths.
+ * High-frequency FFT retains its independent validation. */
 #define CROSS_MIN_INTERVALS 2u
 #define CROSS_MAX_JITTER_PERMILLE 200u
 #define FFT_MAX_N          2048u
@@ -81,6 +81,13 @@ _Static_assert(UI_FONT_W > 0 && UI_FONT_H > 0, "Invalid font dimensions");
 #define SNAP_SAMPLES       (SNAP_WORDS * 2u)
 #define TIM6_CLOCK_HZ      250000000u /* APB1 /1 in this IOC */
 #define TIMER_SPAN_SAMPLES 1440u
+/* V19: 400 ns minimum trigger period at 250 MHz. Preserve ADC sampling
+ * time and resolution; this cap applies only to timer-triggered single ADC. */
+#define SLOW_MAX_RATE_SPS 2500000u
+#define SLOW_MIN_TIMER_TICKS ((TIM6_CLOCK_HZ + SLOW_MAX_RATE_SPS - 1u) / SLOW_MAX_RATE_SPS)
+#define SLOW_RATE_WINDOW_MS 1000u
+#define SLOW_RATE_MAX_WINDOW_MS 3000u
+#define SLOW_RATE_TOL_PERMILLE 20u
 #define FAST_MAX_TDIV_NS   25000u
 #define ENC_EDGES_PER_STEP 4
 #define ENC_DIRECTION      -1
@@ -269,10 +276,17 @@ volatile uint32_t adc_half_count, adc_full_count, adc_error_count;
 volatile uint32_t adc_hal_error, adc_dma_error, adc_rate_sps;
 volatile uint32_t adc1_raw, adc2_raw, adc_raw_word, adc_bad_word;
 volatile uint32_t adc1_isr, adc2_isr, adc_dma_remaining;
-static uint32_t adc_rate_tick, adc_rate_last_count;
+static uint32_t adc_rate_last_count;
+/* V19: slow throughput from coherent DMA head differences (one sample/word).
+ * 0=dual/not applicable, 1=warming, 2=within tolerance, 3=unverified/fault.
+ * Error is absolute; observed throughput is never a frequency correction. */
+volatile uint32_t scope_slow_rate_state, scope_slow_rate_error_permille;
+volatile uint32_t scope_slow_rate_rejected, scope_slow_rate_window_samples;
+static uint32_t slow_rate_anchor_head, slow_rate_anchor_ms;
+static bool slow_rate_have_anchor;
 /* Fast-rate measurement: timestamp complete DMA blocks, not foreground polls.
  * 0=uninitialized, 1=warming up, 2=DWT valid, 3=coarse tick fallback,
- * 4=rejected window, 5=slow-mode throughput (unchanged).
+ * 4=rejected window, 5=slow-mode DMA-head throughput (see scope_slow_rate_state).
  * DWT timestamps use the core clock, NOT an independently calibrated clock. */
 volatile uint32_t adc_rate_status, adc_rate_dwt_enabled, adc_rate_ref_hz;
 volatile uint32_t adc_rate_window_us, adc_rate_window_blocks, adc_rate_rejected;
@@ -940,7 +954,7 @@ static void Scope_Analyze(uint32_t n, uint32_t rate, uint32_t shot_span)
             scope_cross_frequency_hz=(uint32_t)(cross_freq+0.5);
             bool consistent=Scope_CrossConsistency(edges-1u,period,shortest,longest);
             bool valid=period >= (scope_adc_mode ? FREQ_MIN_PERIOD_SLOW : FREQ_MIN_PERIOD_FAST);
-            if(scope_adc_mode && !consistent) valid=false;
+            if(!consistent) valid=false; /* crossing only; FFT validates independently */
             if(!scope_adc_mode && cross_freq>=FFT_SWITCH_HZ) {
                 /* Do not fall back to a misleading crossing estimate when the
                  * spectral result is ambiguous. FFT uses only the copied snap. */
@@ -1375,7 +1389,8 @@ static void Scope_SingleArm(void)
     }
     /* If the fast rate estimate is still warming up, begin at a fresh
      * DMA head only once the acquisition rate is usable. */
-    bool rate_ready=scope_adc_mode?(scope_timer_rate_sps!=0u && timer_ticks!=0u):
+    bool rate_ready=scope_adc_mode?(scope_timer_rate_sps!=0u && timer_ticks!=0u &&
+        scope_slow_rate_state==2u):
         (adc_rate_sps>=9000000u && adc_rate_sps<=10500000u);
     single_cursor_valid=rate_ready && Scope_SingleHead(&single_cursor);
     scope_running=1u;scope_single_status=1u;control_dirty=true;
@@ -1413,6 +1428,11 @@ static void Scope_SingleTask(void)
 {
     if(scope_single_status!=1u && scope_single_status!=2u)return;
     if(adc_test_status!=1u) {Scope_SingleStop(4u);return;}
+    if(scope_adc_mode && scope_slow_rate_state!=2u) {
+        if(scope_slow_rate_state==3u) Scope_SingleStop(4u);
+        else single_cursor_valid=false; /* warm-up; acquire only after validation */
+        return;
+    }
     if(!single_target) {
         uint32_t rate=scope_adc_mode?scope_timer_rate_sps:adc_rate_sps;
         if(scope_adc_mode?(!rate || !timer_ticks):(rate<9000000u || rate>10500000u))return;
@@ -1537,11 +1557,12 @@ static void Scope_Wave_Task(void)
             !Scope_SingleActive();
         bool slow_roll=scope_adc_mode && scope_tdiv_applied_ns>=ROLL_MIN_TDIV_NS;
         bool slow_due=scope_adc_mode && scope_running && due &&
-            adc_test_status==1u && rate!=0u && !Scope_SingleActive() &&
-            (!slow_roll || scope_auto_status==1u);
+            adc_test_status==1u && rate!=0u && scope_slow_rate_state==2u &&
+            !Scope_SingleActive() && (!slow_roll || scope_auto_status==1u);
         if(!fast_due && !slow_due) {Quiet_Reset();quiet_clean_done=false;}
         if(single_ready) {
-            if(adc_test_status!=1u) Scope_SingleStop(4u);
+            if(adc_test_status!=1u || (scope_adc_mode && scope_slow_rate_state!=2u))
+                Scope_SingleStop(4u);
             else {
                 n=single_count;rate=single_rate;
                 memcpy(snap,single_samples,n*sizeof(snap[0]));
@@ -1581,7 +1602,8 @@ static void Scope_Wave_Task(void)
             ++slow_quiet_frames;
         } else if(Scope_SelfClean(now)) {
             return; /* queued one strip; resume normal acquisition/render next idle */
-        } else if(scope_adc_mode && scope_running && due && adc_test_status==1u && rate!=0u) {
+        } else if(scope_adc_mode && scope_running && due && adc_test_status==1u &&
+                  rate!=0u && scope_slow_rate_state==2u) {
             n=(scope_adc_mode && scope_tdiv_applied_ns>=ROLL_MIN_TDIV_NS)?Scope_RollSnapshot():Scope_Snapshot();
         }
         if(n) {
@@ -1595,6 +1617,7 @@ static void Scope_Wave_Task(void)
         } else if((redraw_wait || adc_test_status!=1u) && (frame_valid || redraw_wait)) {
             saved_n=0;saved_shot_span=0u;frame_valid=0;redraw_wait=false;
             scope_frequency_valid=scope_duty_valid=0;scope_capture_samples=0;
+            scope_frequency_hz=0u;scope_frequency_millihz=0u;scope_duty_permille=0u;
             scope_frequency_method=scope_cross_frequency_hz=0u;
             scope_cross_intervals=scope_cross_jitter_permille=scope_cross_consistent=0u;
             scope_fft_peak_hz=scope_fft_quality_permille=scope_fft_length=0u;
@@ -1695,7 +1718,7 @@ static void Scope_TimerDivisors(uint32_t td, uint32_t *psc, uint32_t *arr)
 {
     uint64_t den=(uint64_t)TIMER_SPAN_SAMPLES*1000000000ull;
     uint32_t ticks=(uint32_t)(((uint64_t)TIM6_CLOCK_HZ*td*12u+den/2u)/den);
-    if(ticks<1u) ticks=1u;
+    if(ticks<SLOW_MIN_TIMER_TICKS) ticks=SLOW_MIN_TIMER_TICKS;
     uint32_t p=(ticks+65535u)/65536u;
     uint32_t a=(ticks+p/2u)/p;
     if(a<1u) a=1u;
@@ -1740,7 +1763,11 @@ static bool Scope_ArmADC(bool slow)
     adc_rate_last_count=adc_full_count;
     adc_rate_have_anchor=false;
     adc_rate_status=1u;adc_rate_window_us=0u;adc_rate_window_blocks=0u;
-    adc_rate_tick=adc_activity_ms=HAL_GetTick();
+    slow_rate_have_anchor=false;
+    slow_rate_anchor_ms=adc_activity_ms=HAL_GetTick();
+    slow_rate_anchor_head=0u;
+    scope_slow_rate_state=slow?1u:0u;
+    scope_slow_rate_error_permille=scope_slow_rate_window_samples=0u;
     HAL_StatusTypeDef st=slow ? HAL_ADC_Start_DMA(&hadc1,(uint32_t*)adc_probe_buffer,ADC_PROBE_WORDS) :
         HAL_ADCEx_MultiModeStart_DMA(&hadc1,(uint32_t*)adc_probe_buffer,ADC_PROBE_WORDS);
     if(st!=HAL_OK) {adc_test_status=4u; return false;}
@@ -1932,6 +1959,72 @@ reanchor:
     adc_rate_last_count=count;adc_rate_anchor_cycle=cycle;
     adc_rate_anchor_ms=tick;adc_rate_anchor_half=half;
 }
+/* Report a failed throughput window without stopping ADC or locking timebase.
+ * In RUN clear the untrustworthy frame; a later good window can recover.
+ * STOP retains the previously acquired historical frame. */
+static void ADC_SlowRateReject(void)
+{
+    if(scope_slow_rate_state!=3u && (scope_running || Scope_SingleActive())) {
+        redraw_wait=true; control_dirty=true; Quiet_Reset();
+    }
+    scope_slow_rate_state=3u;
+    ++scope_slow_rate_rejected;
+}
+
+/* Compare against the exact timer ratio, not rounded samples/second.
+ * A mean throughput check cannot prove every individual trigger was accepted. */
+static bool ADC_SlowRateMatches(uint32_t samples, uint32_t elapsed,
+                                uint32_t ticks, uint32_t *error_permille)
+{
+    if(!elapsed || !ticks) { *error_permille=UINT32_MAX; return false; }
+    uint64_t expected=(uint64_t)TIM6_CLOCK_HZ*elapsed;
+    uint64_t observed=(uint64_t)samples*ticks*1000u;
+    uint64_t diff=observed>expected?observed-expected:expected-observed;
+    /* Divide before multiplying in pathological counter-wrap cases. */
+    if(diff>expected*4u) { *error_permille=UINT32_MAX; return false; }
+    *error_permille=(uint32_t)((diff*1000u+expected/2u)/expected);
+    return diff*1000u<=expected*SLOW_RATE_TOL_PERMILLE;
+}
+
+/* Poll every 100 ms in the existing foreground task. A DMA head window works
+ * even at 240 SPS; unlike block counts it does not wait 17 seconds for a block.
+ * HAL tick measures the window (not the waveform sample timebase). */
+static void ADC_SlowRateTask(void)
+{
+    uint32_t tick=HAL_GetTick(), head;
+    if(!Scope_SingleHead(&head) || tick!=HAL_GetTick()) {
+        if((uint32_t)(tick-slow_rate_anchor_ms)>SLOW_RATE_MAX_WINDOW_MS) {
+            adc_rate_sps=0u; adc_rate_status=4u;
+            adc_rate_window_us=adc_rate_window_blocks=0u;
+            scope_slow_rate_error_permille=UINT32_MAX;
+            scope_slow_rate_window_samples=0u;
+            ADC_SlowRateReject(); slow_rate_have_anchor=false; slow_rate_anchor_ms=tick;
+        }
+        return;
+    }
+    if(!slow_rate_have_anchor) {
+        slow_rate_have_anchor=true;
+        slow_rate_anchor_head=head;slow_rate_anchor_ms=tick;
+        return;
+    }
+    uint32_t elapsed=tick-slow_rate_anchor_ms;
+    if(elapsed<SLOW_RATE_WINDOW_MS)return;
+    uint32_t samples=head-slow_rate_anchor_head;
+    slow_rate_anchor_head=head;slow_rate_anchor_ms=tick;
+    uint32_t error=UINT32_MAX;
+    bool usable=elapsed<=SLOW_RATE_MAX_WINDOW_MS && timer_ticks &&
+        samples<=(uint64_t)SLOW_MAX_RATE_SPS*elapsed/1000u+SLOW_MAX_RATE_SPS/10u;
+    bool matches=usable && ADC_SlowRateMatches(samples,elapsed,timer_ticks,&error);
+    scope_slow_rate_error_permille=error;
+    scope_slow_rate_window_samples=usable?samples:0u;
+    adc_rate_sps=usable?(uint32_t)(((uint64_t)samples*1000u+elapsed/2u)/elapsed):0u;
+    adc_rate_window_us=usable?elapsed*1000u:0u;
+    adc_rate_window_blocks=0u; /* head-based, not complete-block measurement */
+    adc_rate_status=usable?5u:4u;
+    if(matches) scope_slow_rate_state=2u;
+    else ADC_SlowRateReject();
+}
+
 static void ADC_Probe_Task(void)
 {
     static uint32_t poll_tick;
@@ -1959,17 +2052,7 @@ static void ADC_Probe_Task(void)
         return;
     }
     if(!scope_adc_mode) ADC_FastRateTask();
-    else {
-        /* Slow mode timebase still uses the exact TIM6 divisors. Preserve
-         * the previous diagnostic throughput measurement. */
-        uint32_t elapsed=now-adc_rate_tick;
-        uint32_t count=adc_full_count;
-        if(elapsed>=1000u && count!=adc_rate_last_count) {
-            adc_rate_sps=(uint32_t)(((uint64_t)(count-adc_rate_last_count)*adc_samples_per_block*1000u)/elapsed);
-            adc_rate_last_count=count;adc_rate_tick=now;
-            adc_rate_status=5u;
-        }
-    }
+    else ADC_SlowRateTask();
     if(e) {
         uint32_t word=adc_probe_buffer[(e&1u)?SNAP_WORDS:0u];
         adc_raw_word=word;
@@ -2206,7 +2289,7 @@ int main(void)
   ADC_RateClockInit();
   Scope_ControlsInit();
   UI_BuildGrid();
-  HAL_TIM_PWM_Start(&htim3, TIM_CHANNEL_1);
+  //HAL_TIM_PWM_Start(&htim3, TIM_CHANNEL_1);
   // HAL_TIM_Base_Start_IT(&htim7);
   HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, GPIO_PIN_SET);
   TFT_Config tft = {
@@ -2577,7 +2660,7 @@ static void MX_TIM3_Init(void)
   htim3.Instance = TIM3;
   htim3.Init.Prescaler = 0;
   htim3.Init.CounterMode = TIM_COUNTERMODE_UP;
-  htim3.Init.Period = 2499;
+  htim3.Init.Period = 12499;
   htim3.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
   htim3.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
   if (HAL_TIM_Base_Init(&htim3) != HAL_OK)
@@ -2600,7 +2683,7 @@ static void MX_TIM3_Init(void)
     Error_Handler();
   }
   sConfigOC.OCMode = TIM_OCMODE_PWM1;
-  sConfigOC.Pulse = 1250;
+  sConfigOC.Pulse = 6250;
   sConfigOC.OCPolarity = TIM_OCPOLARITY_HIGH;
   sConfigOC.OCFastMode = TIM_OCFAST_DISABLE;
   if (HAL_TIM_PWM_ConfigChannel(&htim3, &sConfigOC, TIM_CHANNEL_1) != HAL_OK)
