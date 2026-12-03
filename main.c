@@ -2,7 +2,7 @@
 /**
   ******************************************************************************
   * @file           : main.c
-  * @brief          : V19 - TIM6 conversion margin and sampling integrity validation
+  * @brief          : V20 - qualified crossing recovery; V19 ADC timing retained
   ******************************************************************************
   * @attention
   *
@@ -72,6 +72,14 @@ _Static_assert(UI_FONT_W > 0 && UI_FONT_H > 0, "Invalid font dimensions");
  * High-frequency FFT retains its independent validation. */
 #define CROSS_MIN_INTERVALS 2u
 #define CROSS_MAX_JITTER_PERMILLE 200u
+/* V20: retry inconsistent low-frequency crossing with sustained Schmitt
+ * states. Keep the original valid crossing and high-frequency FFT paths.
+ * Three consecutive raw samples outside each band qualify a state; do not
+ * use recovery for a record whose raw or recovered period is <16 samples. */
+#define CROSS_QUAL_SAMPLES 3u
+#define CROSS_QUAL_MIN_PERIOD 16.0f
+/* Internal PWM stays OFF for external DAC tests. Set 1 for PWM regression. */
+#define SCOPE_TEST_PWM_ENABLE 1u
 #define FFT_MAX_N          2048u
 #define FFT_MIN_N          128u
 #define FFT_SWITCH_HZ      1500000u
@@ -168,6 +176,10 @@ volatile uint32_t scope_frequency_method, scope_cross_frequency_hz;
 /* Read-only crossing diagnostics; jitter = worst interval deviation/mean. */
 volatile uint32_t scope_cross_intervals, scope_cross_jitter_permille;
 volatile uint32_t scope_cross_consistent;
+/* V20 diagnostics: 0=ordinary path, 1=qualified recovery accepted,
+ * 2=qualified recovery attempted but rejected. Raw diagnostics precede retry. */
+volatile uint32_t scope_cross_qualified, scope_cross_raw_hz;
+volatile uint32_t scope_cross_raw_jitter_permille, scope_cross_raw_intervals;
 volatile uint32_t scope_fft_peak_hz, scope_fft_quality_permille;
 volatile uint32_t scope_fft_length; /* actual FFT points, 0=no FFT */
 /* FFT diagnostics: power ratio x1000 (999999 = capped/no competitor).
@@ -860,6 +872,73 @@ static bool Scope_CrossConsistency(uint32_t intervals, float period,
     return scope_cross_consistent!=0u;
 }
 
+/* No filtering, averaging or edits to snap[]. A midpoint timestamp is
+ * provisional until the opposite hysteresis band has been held for three
+ * consecutive samples. A short excursion cannot by itself change state.
+ * Latest direction-appropriate midpoint crossing is used for interpolation.
+ * State 0 is unknown until an initial stable band is observed. */
+typedef struct {
+    float first, last, shortest, longest, fall, high_sum, duty_period;
+    uint32_t edges, duty_cycles;
+    bool have_fall;
+    uint32_t trigger;
+    float trigger_frac;
+    bool trigger_found;
+} ScopeQualifiedCross;
+
+static ScopeQualifiedCross Scope_QualifiedCross(uint32_t n, uint32_t mid,
+                                                uint32_t h, uint32_t span)
+{
+    ScopeQualifiedCross q={0};
+    q.shortest=1.0e30f;
+    uint32_t state=0u, lo_count=0u, hi_count=0u;
+    float rise_t=0.0f, fall_t=0.0f;
+    bool rise_pending=false, fall_pending=false;
+    for(uint32_t i=0u;i<n;++i) {
+        uint32_t b=snap[i];
+        lo_count=b<=mid-h ? (lo_count<CROSS_QUAL_SAMPLES?lo_count+1u:lo_count):0u;
+        hi_count=b>=mid+h ? (hi_count<CROSS_QUAL_SAMPLES?hi_count+1u:hi_count):0u;
+        if(i) {
+            uint32_t a=snap[i-1u];
+            if(state==1u && a<mid && b>=mid && b>a) {
+                rise_t=(float)(i-1u)+(float)(mid-a)/(float)(b-a);
+                rise_pending=true;
+            }
+            if(state==2u && a>mid && b<=mid && a>b) {
+                fall_t=(float)(i-1u)+(float)(a-mid)/(float)(a-b);
+                fall_pending=true;
+            }
+        }
+        if(lo_count==CROSS_QUAL_SAMPLES && state!=1u) {
+            if(state==2u && fall_pending && q.edges) {
+                q.fall=fall_t;q.have_fall=true;
+            }
+            state=1u;rise_pending=false;
+        }
+        if(hi_count==CROSS_QUAL_SAMPLES && state!=2u) {
+            if(state==1u && rise_pending) {
+                float t=rise_t;
+                uint32_t pos=(uint32_t)t;
+                if(!q.trigger_found && pos+span<n) {
+                    q.trigger=pos;q.trigger_frac=t-(float)pos;q.trigger_found=true;
+                }
+                if(!q.edges) q.first=t;
+                else {
+                    float interval=t-q.last;
+                    if(interval<q.shortest)q.shortest=interval;
+                    if(interval>q.longest)q.longest=interval;
+                    if(q.have_fall && q.fall>q.last && q.fall<t) {
+                        q.high_sum+=q.fall-q.last;q.duty_period+=interval;++q.duty_cycles;
+                    }
+                }
+                q.last=t;++q.edges;q.have_fall=false;
+            }
+            state=2u;fall_pending=false;
+        }
+    }
+    return q;
+}
+
 /* shot_span=0 keeps the V17 RUN/roll behavior. For a shot, voltage stats
  * and drawing use its first shot_span real samples (pre-edge + trigger).
  * FRQ/PER and crossing-based duty use the complete contiguous record. */
@@ -906,6 +985,7 @@ static void Scope_Analyze(uint32_t n, uint32_t rate, uint32_t shot_span)
     scope_frequency_valid=0u; scope_duty_valid=0u; scope_frequency_hz=0u; scope_frequency_millihz=0u; scope_duty_permille=0u;
     scope_frequency_method=0u;scope_cross_frequency_hz=0u;
     scope_cross_intervals=scope_cross_jitter_permille=scope_cross_consistent=0u;
+    scope_cross_qualified=scope_cross_raw_hz=scope_cross_raw_jitter_permille=scope_cross_raw_intervals=0u;
     scope_fft_peak_hz=0u;scope_fft_quality_permille=0u;scope_fft_length=0u;
     scope_fft_second_hz=scope_fft_ratio_permille=scope_fft_reject_mask=0u;
     scope_nyquist_status=scope_nyquist_candidate_hz=0u;
@@ -953,6 +1033,33 @@ static void Scope_Analyze(uint32_t n, uint32_t rate, uint32_t shot_span)
             double freq=cross_freq;
             scope_cross_frequency_hz=(uint32_t)(cross_freq+0.5);
             bool consistent=Scope_CrossConsistency(edges-1u,period,shortest,longest);
+            scope_cross_raw_hz=scope_cross_frequency_hz;
+            scope_cross_raw_jitter_permille=scope_cross_jitter_permille;
+            scope_cross_raw_intervals=scope_cross_intervals;
+            /* Preserve the original FFT decision and all already-valid crossings.
+             * Recovery is deliberately restricted to inconsistent, well-sampled
+             * records. Narrow legitimate pulses can fail qualification; do not
+             * force a result or relax the existing consistency threshold. */
+            if(!consistent && period>=CROSS_QUAL_MIN_PERIOD &&
+               cross_freq<(double)FFT_SWITCH_HZ) {
+                scope_cross_qualified=2u;
+                ScopeQualifiedCross q=Scope_QualifiedCross(n,mid,h,span);
+                if(q.edges>=CROSS_MIN_INTERVALS+1u && q.last>q.first) {
+                    float qp=(q.last-q.first)/(float)(q.edges-1u);
+                    float qdev=fmaxf(fabsf(q.shortest-qp),fabsf(q.longest-qp));
+                    if(qp>=CROSS_QUAL_MIN_PERIOD &&
+                       qdev*1000.0f<=qp*(float)CROSS_MAX_JITTER_PERMILLE) {
+                        period=qp;cross_freq=actual_rate/(double)period;freq=cross_freq;
+                        scope_cross_frequency_hz=(uint32_t)(cross_freq+0.5);
+                        consistent=Scope_CrossConsistency(q.edges-1u,period,q.shortest,q.longest);
+                        scope_cross_qualified=1u;
+                        duty_cycles=q.duty_cycles;high_sum=q.high_sum;duty_period=q.duty_period;
+                        if(!shot_span && !roll) {
+                            trigger=q.trigger;trigger_frac=q.trigger_frac;trigger_found=q.trigger_found;
+                        }
+                    }
+                }
+            }
             bool valid=period >= (scope_adc_mode ? FREQ_MIN_PERIOD_SLOW : FREQ_MIN_PERIOD_FAST);
             if(!consistent) valid=false; /* crossing only; FFT validates independently */
             if(!scope_adc_mode && cross_freq>=FFT_SWITCH_HZ) {
@@ -1620,6 +1727,7 @@ static void Scope_Wave_Task(void)
             scope_frequency_hz=0u;scope_frequency_millihz=0u;scope_duty_permille=0u;
             scope_frequency_method=scope_cross_frequency_hz=0u;
             scope_cross_intervals=scope_cross_jitter_permille=scope_cross_consistent=0u;
+            scope_cross_qualified=scope_cross_raw_hz=scope_cross_raw_jitter_permille=scope_cross_raw_intervals=0u;
             scope_fft_peak_hz=scope_fft_quality_permille=scope_fft_length=0u;
             scope_fft_second_hz=scope_fft_ratio_permille=scope_fft_reject_mask=0u;
             scope_nyquist_status=scope_nyquist_candidate_hz=0u;
@@ -2289,7 +2397,9 @@ int main(void)
   ADC_RateClockInit();
   Scope_ControlsInit();
   UI_BuildGrid();
-  //HAL_TIM_PWM_Start(&htim3, TIM_CHANNEL_1);
+#if SCOPE_TEST_PWM_ENABLE
+  HAL_TIM_PWM_Start(&htim3, TIM_CHANNEL_1);
+#endif
   // HAL_TIM_Base_Start_IT(&htim7);
   HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, GPIO_PIN_SET);
   TFT_Config tft = {
@@ -2660,7 +2770,7 @@ static void MX_TIM3_Init(void)
   htim3.Instance = TIM3;
   htim3.Init.Prescaler = 0;
   htim3.Init.CounterMode = TIM_COUNTERMODE_UP;
-  htim3.Init.Period = 12499;
+  htim3.Init.Period = 2499;
   htim3.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
   htim3.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
   if (HAL_TIM_Base_Init(&htim3) != HAL_OK)
@@ -2683,7 +2793,7 @@ static void MX_TIM3_Init(void)
     Error_Handler();
   }
   sConfigOC.OCMode = TIM_OCMODE_PWM1;
-  sConfigOC.Pulse = 6250;
+  sConfigOC.Pulse = 1250;
   sConfigOC.OCPolarity = TIM_OCPOLARITY_HIGH;
   sConfigOC.OCFastMode = TIM_OCFAST_DISABLE;
   if (HAL_TIM_PWM_ConfigChannel(&htim3, &sConfigOC, TIM_CHANNEL_1) != HAL_OK)
