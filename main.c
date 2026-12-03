@@ -2,7 +2,7 @@
 /**
   ******************************************************************************
   * @file           : main.c
-  * @brief          : V20 - qualified crossing recovery; V19 ADC timing retained
+  * @brief          : V24 - independent vertical reference; V23 trigger retained
   ******************************************************************************
   * @attention
   *
@@ -78,6 +78,24 @@ _Static_assert(UI_FONT_W > 0 && UI_FONT_H > 0, "Invalid font dimensions");
  * use recovery for a record whose raw or recovered period is <16 samples. */
 #define CROSS_QUAL_SAMPLES 3u
 #define CROSS_QUAL_MIN_PERIOD 16.0f
+/* V21: display-only A/B switch; 0 restores V20 plot mapping. */
+#define SCOPE_VISUAL_SUBSAMPLE 1u
+/* V22: display-only A/B switch. 0 retains the complete V21 renderer. */
+#define SCOPE_VISUAL_EDGE_RASTER 1u
+#define VISUAL_EDGE_MIN_DY 16u
+#define VISUAL_EDGE_SLOPE 8u
+#define VISUAL_MIN_PERIOD 16.0
+/* V23: display-only reference tracking. Change scope_visual_lock_enable
+ * in Live Expressions for A/B comparison on the next fresh RUN frame. */
+#define SCOPE_VISUAL_LOCK_DEFAULT 1u
+#define VISUAL_LOCK_CONFIRM 3u
+#define VISUAL_LOCK_TRACK_DIV 8u
+/* V24: vertical coordinate reference is independent of V23 trigger tracking.
+ * A/B via Live Expressions; applied on the next fresh eligible frame. */
+#define SCOPE_VISUAL_VERTICAL_DEFAULT 1u
+#define VISUAL_VERTICAL_HOLD_PX 5u
+#define VISUAL_VERTICAL_MAX_HOLD_MV 150u
+#define VISUAL_VERTICAL_CONFIRM_FRAMES 6u
 /* Internal PWM stays OFF for external DAC tests. Set 1 for PWM regression. */
 #define SCOPE_TEST_PWM_ENABLE 1u
 #define FFT_MAX_N          2048u
@@ -229,6 +247,35 @@ static char last_header[6][24], last_footer[6][24];
 static uint8_t text_valid[12], text_color_sel[12];
 static uint8_t text_index, text_frames;
 static uint32_t saved_n, saved_rate, last_roll_w = UINT32_MAX;
+/* V21: 0=legacy/free-run/shot/roll, 1=periodic subpixel point mapping,
+ * 2=periodic fractional min/max bins, 3=V22 sample-point raster.
+ * Trigger position is Q16 sample units. */
+volatile uint32_t scope_visual_mode, scope_visual_trigger_q16;
+/* V23: diagnostic state 0=V22/bypass, 1=acquired/reacquired,
+ * 2=held, 3=tracking, 4=no qualified visual edge (V22 fallback).
+ * Only lock_enable is writable. All others describe the completed analysis.
+ * Fraction is Q16 within one sample, NOT physical trigger jitter. */
+volatile uint32_t scope_visual_lock_enable=SCOPE_VISUAL_LOCK_DEFAULT;
+volatile uint32_t scope_visual_lock_state, scope_visual_level_code;
+volatile uint32_t scope_visual_raw_center_mv, scope_visual_phase_q16;
+volatile uint32_t scope_visual_relocks, scope_visual_fallbacks;
+volatile uint32_t scope_visual_changed_cols, scope_visual_changed_pixels;
+volatile uint32_t scope_visual_compare_valid;
+volatile uint32_t scope_visual_frame_seq;
+static bool visual_lock_valid;
+static uint32_t visual_lock_level, visual_lock_range, visual_lock_td;
+static uint32_t visual_lock_adc_mode, visual_lock_ref;
+static uint64_t visual_lock_freq;
+/* V24: 0=bypass, 1=initialized, 2=held, 3=change pending, 4=recentered.
+ * Only vertical_enable is writable. Center is a drawing coordinate, not AVG. */
+volatile uint32_t scope_visual_vertical_enable=SCOPE_VISUAL_VERTICAL_DEFAULT;
+volatile uint32_t scope_visual_vertical_state, scope_visual_vertical_hold_mv;
+volatile uint32_t scope_visual_vertical_pending, scope_visual_vertical_recenters;
+static bool visual_vertical_valid;
+static uint32_t visual_vertical_center, visual_vertical_td, visual_vertical_ref;
+static uint32_t visual_vertical_adc_mode;
+static int8_t visual_vertical_direction;
+
 static uint32_t saved_shot_span; /* 0=ordinary RUN; otherwise frozen display count */
 static uint16_t grid_rows[8][SCOPE_W];
 static uint8_t grid_row_id[PLOT_H];
@@ -939,11 +986,265 @@ static ScopeQualifiedCross Scope_QualifiedCross(uint32_t n, uint32_t mid,
     return q;
 }
 
+/* V21: piecewise-linear boundary evaluation, with every REAL sample inside
+ * each pixel interval retained in the extrema. Never modify snap[]. q is
+ * relative to trigger, in Q16 samples. Caller proves the last endpoint exists. */
+static uint16_t Scope_VisualAt(uint32_t trigger, uint32_t q)
+{
+    uint32_t i=trigger+(q>>16u), f=q&65535u;
+    uint32_t a=snap[i];
+    if(!f) return (uint16_t)a;
+    return (uint16_t)((a*(65536u-f)+(uint32_t)snap[i+1u]*f+32768u)>>16u);
+}
+static void Scope_VisualExtrema(uint32_t trigger,uint32_t a,uint32_t b,
+                                uint16_t *lo,uint16_t *hi)
+{
+    uint16_t u=Scope_VisualAt(trigger,a),v=Scope_VisualAt(trigger,b);
+    *lo=u<v?u:v;*hi=u>v?u:v;
+    for(uint32_t i=(a+65535u)>>16u;i<=(b>>16u);++i) {
+        uint16_t z=snap[trigger+i];
+        if(z<*lo)*lo=z;
+        if(z>*hi)*hi=z;
+    }
+}
+
+/* V22: rasterize real sample vertices at their nearest pixel. For an
+ * unresolved steep adjacent-sample transition only, draw the connector at
+ * the midpoint of its time interval (not an estimate of physical rise time).
+ * All vertices survive in their own column extrema. A resolved ramp keeps
+ * its intermediate sample vertices; no signal classification or data edits.
+ * Used only for validated periodic traces with at most 2 pixels/sample. */
+static void Scope_VisualPut(uint32_t x, int16_t y)
+{
+    if(!new_valid[x]) {new_lo[x]=new_hi[x]=y;new_valid[x]=1u;}
+    else {if(y<new_lo[x])new_lo[x]=y;if(y>new_hi[x])new_hi[x]=y;}
+}
+static uint32_t Scope_VisualPixel(uint32_t q)
+{
+    uint32_t x=(q+32768u)>>16u;
+    return x<SCOPE_W?x:SCOPE_W-1u;
+}
+static uint32_t Scope_VisualDelta(uint16_t a,uint16_t b)
+{
+    return a>b?(uint32_t)a-b:(uint32_t)b-a;
+}
+static bool Scope_VisualIsolatedEdge(uint32_t i,uint32_t n)
+{
+    if(i<2u || i+1u>=n)return false;
+    uint32_t d=Scope_VisualDelta(snap[i-1u],snap[i]);
+    /* Require locally flat endpoints, so a sampled ramp or ordinary sine
+     * is not converted into a series of artificial square-wave steps. */
+    return d>=32u && Scope_VisualDelta(snap[i-2u],snap[i-1u])*8u<=d &&
+        Scope_VisualDelta(snap[i],snap[i+1u])*8u<=d;
+}
+static void Scope_VisualSegment(uint32_t aq, int16_t ay, uint32_t bq, int16_t by,
+                                bool isolated)
+{
+    uint32_t a=Scope_VisualPixel(aq),b=Scope_VisualPixel(bq),dx=b-a;
+    int32_t dy=(int32_t)by-ay;
+    uint32_t mag=(uint32_t)(dy<0?-dy:dy);
+    Scope_VisualPut(a,ay);Scope_VisualPut(b,by);
+    if(!dx)return; /* both real vertices retained in a single column */
+    if(isolated && mag>=VISUAL_EDGE_MIN_DY && mag>=VISUAL_EDGE_SLOPE*dx) {
+        uint32_t m=Scope_VisualPixel(aq+(bq-aq)/2u);
+        if(m<a)m=a;
+        if(m>b)m=b;
+        for(uint32_t x=a;x<=m;++x)Scope_VisualPut(x,ay);
+        for(uint32_t x=m;x<=b;++x)Scope_VisualPut(x,by);
+    } else {
+        /* Nearest-pixel linear path for ordinary slopes. */
+        for(uint32_t x=a+1u;x<b;++x) {
+            int32_t num=dy*(int32_t)(x-a);
+            num+=num>=0?(int32_t)(dx/2u):-(int32_t)(dx/2u);
+            Scope_VisualPut(x,(int16_t)(ay+num/(int32_t)dx));
+        }
+    }
+}
+static void Scope_VisualRaster(uint32_t n,uint32_t trigger,uint32_t phase,uint32_t span,
+                               uint32_t ref,uint32_t center,uint32_t div)
+{
+    /* Caller proves the endpoints exist. Exact at span=240/480; Q16
+     * scale error otherwise <0.008 pixel over this restricted window. */
+    uint32_t scale=(SCOPE_W<<16u)/span;
+    uint32_t phase_px=(uint32_t)(((uint64_t)phase*scale+32768u)>>16u);
+    uint32_t end=phase+(span<<16u), aq=0u;
+    bool prev_raw=false;
+    int16_t ay=Scope_Y(Scope_VisualAt(trigger,phase),ref,center,div);
+    memset(new_valid,0,sizeof(new_valid));
+    for(uint32_t i=(phase+65535u)>>16u;i<=(end>>16u);++i) {
+        uint32_t px=i*scale-phase_px;
+        int16_t y=Scope_Y(snap[trigger+i],ref,center,div);
+        Scope_VisualSegment(aq,ay,px,y,prev_raw && Scope_VisualIsolatedEdge(trigger+i,n));
+        aq=px;ay=y;prev_raw=true;
+    }
+    Scope_VisualSegment(aq,ay,SCOPE_W<<16u,
+                        Scope_Y(Scope_VisualAt(trigger,end),ref,center,div),false);
+}
+
+/* V23: choose a rising edge for DISPLAY only. Require sustained low/high
+ * states to reject short excursions; retain the actual midpoint bracket.
+ * A narrow or ambiguous pulse falls back to the untouched V22 alignment.
+ * Never synthesize samples, change measurement crossings, or wait for DMA. */
+static bool Scope_VisualFindTrigger(uint32_t n, uint32_t span, uint32_t level,
+                                    uint32_t h, uint32_t *origin, uint32_t *phase)
+{
+    if(span>=n || level<h || level+h>4095u) return false;
+    uint32_t low=0u,high=0u,pos=0u,frac=0u;
+    bool armed=false,pending=false;
+    for(uint32_t i=0u;i<n;++i) {
+        uint32_t b=snap[i];
+        if(b<=level-h) {
+            if(low<VISUAL_LOCK_CONFIRM) ++low;
+            if(low==VISUAL_LOCK_CONFIRM) {armed=true;pending=false;}
+        } else low=0u;
+        if(b>=level+h) {if(high<VISUAL_LOCK_CONFIRM) ++high;}
+        else high=0u;
+        if(i && armed) {
+            uint32_t a=snap[i-1u];
+            if(a<level && b>=level && b>a) {
+                pos=i-1u;
+                /* Integer Q16 interpolation, rounded at the actual bracket. */
+                frac=((level-a)*65536u+(b-a)/2u)/(b-a);
+                if(frac==65536u) {++pos;frac=0u;}
+                pending=true;
+            }
+            if(b<=level-h) pending=false;
+            if(high==VISUAL_LOCK_CONFIRM && pending) {
+                if(pos+span+(frac?1u:0u)>=n) return false;
+                *origin=pos;*phase=frac;return true;
+            }
+        }
+    }
+    return false;
+}
+
+/* Stable midpoint for the drawing coordinate system, not the measurement.
+ * Hold small reference changes (at most one vertical pixel or 1/64 Vpp).
+ * Track intermediate changes by 1/8 per fresh capture; immediately reacquire
+ * for large changes, invalid levels, new scales/mode or a new frequency.
+ * The recorded voltage, noise, peaks and excursions remain drawn as acquired.
+ * A V/DIV redraw of a stopped frame must not advance this tracking state. */
+static void Scope_VisualReset(void)
+{
+    visual_lock_valid=false;
+    scope_visual_lock_state=0u;
+    scope_visual_level_code=0u;
+}
+static bool Scope_VisualLock(uint32_t n,uint32_t span,uint32_t mn,uint32_t mx,
+                            uint32_t td,uint32_t ref,uint32_t div,bool fresh,
+                            uint32_t *trigger,uint32_t *phase,uint32_t *center)
+{
+    uint32_t range=mx-mn,mid=(mn+mx)/2u,h=range/16u;
+    if(h<4u)h=4u;
+    if(fresh) {
+        if(!scope_visual_lock_enable) {Scope_VisualReset();return false;}
+        uint32_t delta=mid>visual_lock_level?mid-visual_lock_level:visual_lock_level-mid;
+        uint32_t rd=range>visual_lock_range?range-visual_lock_range:visual_lock_range-range;
+        uint64_t f=scope_frequency_millihz;
+        uint64_t fd=f>visual_lock_freq?f-visual_lock_freq:visual_lock_freq-f;
+        uint32_t jump=range/8u;if(jump<16u)jump=16u;
+        if(!visual_lock_valid || visual_lock_td!=td || visual_lock_ref!=ref ||
+           visual_lock_adc_mode!=scope_adc_mode || delta>=jump ||
+           rd>visual_lock_range/4u || fd>visual_lock_freq/20u ||
+           visual_lock_level<mn+h || visual_lock_level>mx-h) {
+            visual_lock_level=mid;scope_visual_lock_state=1u;
+            ++scope_visual_relocks;
+        } else {
+            uint32_t hold=range/64u;
+            uint32_t pixel=(div*4095u)/(ref*GRID_DY);
+            if(hold>pixel)hold=pixel;
+            if(hold<2u)hold=2u;
+            if(delta<=hold) scope_visual_lock_state=2u;
+            else {
+                uint32_t step=(delta+VISUAL_LOCK_TRACK_DIV-1u)/VISUAL_LOCK_TRACK_DIV;
+                if(mid>visual_lock_level)visual_lock_level+=step;
+                else visual_lock_level-=step;
+                scope_visual_lock_state=3u;
+            }
+        }
+        visual_lock_valid=true;visual_lock_td=td;visual_lock_ref=ref;
+        visual_lock_adc_mode=scope_adc_mode;visual_lock_range=range;visual_lock_freq=f;
+    }
+    if(!visual_lock_valid) return false;
+    uint32_t t,p;
+    if(!Scope_VisualFindTrigger(n,span,visual_lock_level,h,&t,&p)) {
+        if(fresh) {
+            Scope_VisualReset();scope_visual_lock_state=4u;
+            ++scope_visual_fallbacks;
+        }
+        return false;
+    }
+    *trigger=t;*phase=p;*center=Code_mV(visual_lock_level,ref);
+    scope_visual_level_code=visual_lock_level;
+    return true;
+}
+
+/* V24: independent display center. A brief peak or a horizontal relock
+ * must not shift the vertical reference. Keep a fixed origin inside a
+ * five-pixel deadband (capped at 150 mV), then recenter only after six
+ * consecutive fresh eligible captures outside it in the same direction.
+ * The trace is still rendered from all original sample vertices/extrema;
+ * real offset/amplitude changes remain visible relative to the held center.
+ * No waiting, sample filtering, gain adjustment, or measurement changes.
+ * STOP/V-DIV redraws reuse the saved reference without advancing counters. */
+static void Scope_VisualVerticalReset(void)
+{
+    visual_vertical_valid=false;
+    visual_vertical_direction=0;
+    scope_visual_vertical_pending=0u;
+    scope_visual_vertical_hold_mv=0u;
+    scope_visual_vertical_state=0u;
+}
+static uint32_t Scope_VisualVertical(bool eligible,bool fresh,uint32_t raw,
+                                     uint32_t legacy,uint32_t td,uint32_t ref,
+                                     uint32_t div)
+{
+    if(!fresh) return visual_vertical_valid?visual_vertical_center:legacy;
+    if(!eligible || !scope_visual_lock_enable || !scope_visual_vertical_enable) {
+        Scope_VisualVerticalReset();return legacy;
+    }
+    uint32_t hold=(div*VISUAL_VERTICAL_HOLD_PX+GRID_DY-1u)/GRID_DY;
+    if(hold<2u)hold=2u;
+    if(hold>VISUAL_VERTICAL_MAX_HOLD_MV)hold=VISUAL_VERTICAL_MAX_HOLD_MV;
+    scope_visual_vertical_hold_mv=hold;
+    if(!visual_vertical_valid || visual_vertical_td!=td || visual_vertical_ref!=ref ||
+       visual_vertical_adc_mode!=scope_adc_mode) {
+        visual_vertical_valid=true;
+        visual_vertical_center=raw;
+        visual_vertical_td=td;visual_vertical_ref=ref;
+        visual_vertical_adc_mode=scope_adc_mode;
+        visual_vertical_direction=0;
+        scope_visual_vertical_pending=0u;
+        scope_visual_vertical_state=1u;
+        return visual_vertical_center;
+    }
+    int32_t delta=(int32_t)raw-(int32_t)visual_vertical_center;
+    if(delta<=(int32_t)hold && delta>=-(int32_t)hold) {
+        visual_vertical_direction=0;scope_visual_vertical_pending=0u;
+        scope_visual_vertical_state=2u;
+    } else {
+        int8_t direction=delta>0?1:-1;
+        if(direction!=visual_vertical_direction) {
+            visual_vertical_direction=direction;scope_visual_vertical_pending=0u;
+        }
+        if(++scope_visual_vertical_pending>=VISUAL_VERTICAL_CONFIRM_FRAMES) {
+            visual_vertical_center=raw;visual_vertical_direction=0;
+            scope_visual_vertical_pending=0u;
+            ++scope_visual_vertical_recenters;scope_visual_vertical_state=4u;
+        } else scope_visual_vertical_state=3u;
+    }
+    return visual_vertical_center;
+}
+
 /* shot_span=0 keeps the V17 RUN/roll behavior. For a shot, voltage stats
  * and drawing use its first shot_span real samples (pre-edge + trigger).
  * FRQ/PER and crossing-based duty use the complete contiguous record. */
-static void Scope_Analyze(uint32_t n, uint32_t rate, uint32_t shot_span)
+static void Scope_Analyze(uint32_t n, uint32_t rate, uint32_t shot_span, bool fresh)
 {
+    bool visual_compare=fresh && frame_valid && !shot_span && scope_running &&
+        frame_tdiv_ns==scope_tdiv_applied_ns && frame_vdiv_mv==scope_vdiv_mv &&
+        scope_auto_status!=1u && !redraw_wait && noise_test_status!=3u &&
+        old_valid[0] && old_valid[SCOPE_W-1u];
     uint32_t ref=scope_vref_mv, center=0u, div=scope_vdiv_mv;
     if (ref < 1000u || ref > 3600u) ref=3300u;
     if (div < 10u) div=10u;
@@ -1083,19 +1384,62 @@ static void Scope_Analyze(uint32_t n, uint32_t rate, uint32_t shot_span)
         }
     }
     if(roll && !shot_span) trigger=n-span;
+    /* Only align validated, sufficiently sampled periodic RUN/STOP frames.
+     * No phase synthesis near Nyquist and no changes to Single Shot or roll.
+     * Redraws use the same snapshot and produce the same plot. */
+    uint32_t phase_q16=(uint32_t)(trigger_frac*65536.0f);
+    bool visual_periodic=SCOPE_VISUAL_SUBSAMPLE && !shot_span && !roll &&
+        trigger_found && scope_frequency_valid && scope_frequency_method==1u &&
+        scope_cross_consistent && scope_frequency_millihz &&
+        (double)rate*1000.0/(double)scope_frequency_millihz>=VISUAL_MIN_PERIOD;
+    /* V23 changes only display origin and center, AFTER measurements.
+     * For ordinary V22 fallback all existing mapping remains intact. */
+    uint32_t locked_center=0u;
+    bool locked=false;
+    scope_visual_raw_center_mv=Code_mV(((uint32_t)mn+mx)/2u,ref);
+    if(visual_periodic && scope_auto_status!=1u && noise_test_status!=3u) {
+        locked=Scope_VisualLock(n,span,mn,mx,td,ref,div,fresh,
+                               &trigger,&phase_q16,&locked_center);
+        if(locked)trigger_frac=(float)phase_q16/65536.0f;
+    } else if(fresh) Scope_VisualReset();
+    scope_visual_phase_q16=trigger_found?phase_q16:0u;
+    /* Last fractional endpoint requires a real following sample. */
+    bool visual_bins=visual_periodic && span>=SCOPE_W &&
+        trigger+span+(phase_q16?1u:0u)<n;
+    bool visual_raster=SCOPE_VISUAL_EDGE_RASTER && visual_periodic &&
+        span>=SCOPE_W/2u &&
+        trigger+span+(phase_q16?1u:0u)<n;
+    scope_visual_mode=visual_raster?3u:(visual_bins?2u:((visual_periodic && span<SCOPE_W)?1u:0u));
+    scope_visual_trigger_q16=trigger_found?(trigger<<16u)+phase_q16:0u;
+    /* Fixed-point bin boundary accumulator: exact total span, no per-pixel
+     * 64-bit division on the new path. */
+    uint32_t visual_q=phase_q16, visual_rem=0u;
+    uint32_t visual_step=(span<<16u)/SCOPE_W;
+    uint32_t visual_extra=(span<<16u)%SCOPE_W;
     /* Auto-center the displayed window as in the old firmware. */
     uint16_t win_min=4095u,win_max=0u;
     for(uint32_t i=trigger;i<trigger+span;++i) {
         if(snap[i]<win_min) win_min=snap[i];
         if(snap[i]>win_max) win_max=snap[i];
     }
-    center=Code_mV(((uint32_t)win_min+win_max)/2u,ref);
+    /* A periodic trace should not jump vertically when a partial cycle
+     * enters/leaves the visible window. Use the same full-record midpoint
+     * as its validated trigger. This is display centering only. */
+    center=visual_periodic?Code_mV(((uint32_t)mn+mx)/2u,ref):
+        Code_mV(((uint32_t)win_min+win_max)/2u,ref);
+    if(locked)center=locked_center;
+    /* The independent center survives horizontal relocks/fallbacks, but
+     * only for validated periodic non-roll ordinary frames. Disabled = V23. */
+    center=Scope_VisualVertical(visual_periodic && scope_auto_status!=1u &&
+                                noise_test_status!=3u,fresh,
+                                scope_visual_raw_center_mv,center,td,ref,div);
     scope_center_mv=center;
     /* Keep internal saturation diagnostic, without status text or suppressing
        normal rail-to-rail waveform measurements. */
     /* Min/max per screen column, interpolation only when more pixels than
      * samples. No averaging that could erase a narrow peak. */
-    for(uint32_t x=0;x<SCOPE_W;++x) {
+    if(visual_raster) Scope_VisualRaster(n,trigger,phase_q16,span,ref,center,div);
+    else for(uint32_t x=0;x<SCOPE_W;++x) {
         new_valid[x]=1u;
         if(roll && span<full_span) {
             /* Preserve the same time per pixel while filling from the right.
@@ -1112,6 +1456,17 @@ static void Scope_Analyze(uint32_t n, uint32_t rate, uint32_t shot_span)
                 if(y>hi) hi=y;
             }
             new_lo[x]=lo;new_hi[x]=hi;
+            continue;
+        }
+        if(visual_bins) {
+            uint32_t next=visual_q+visual_step;
+            visual_rem+=visual_extra;
+            if(visual_rem>=SCOPE_W) {++next;visual_rem-=SCOPE_W;}
+            uint16_t lo,hi;
+            Scope_VisualExtrema(trigger,visual_q,next,&lo,&hi);
+            new_lo[x]=Scope_Y(hi,ref,center,div);
+            new_hi[x]=Scope_Y(lo,ref,center,div);
+            visual_q=next;
             continue;
         }
         uint32_t a=(uint32_t)((uint64_t)x*span/SCOPE_W);
@@ -1141,7 +1496,28 @@ static void Scope_Analyze(uint32_t n, uint32_t rate, uint32_t shot_span)
         if(new_lo[x]>new_hi[x-1u]) new_lo[x]=new_hi[x-1u];
         else if(new_hi[x]<new_lo[x-1u]) new_hi[x]=new_lo[x-1u];
     }
+    /* Compare the finished new model to the committed old TFT model.
+     * This is a display-change metric, NOT a raw-signal jitter estimate.
+     * Scale changes and uncommitted/noise-test frames are excluded. */
+    if(fresh) {
+        uint32_t cols=0u,pixels=0u;
+        if(visual_compare) for(uint32_t x=0;x<SCOPE_W;++x) {
+            bool a=old_valid[x]!=0u,b=new_valid[x]!=0u;
+            uint32_t diff=0u;
+            if(a)diff+=(uint32_t)(old_hi[x]-old_lo[x]+1);
+            if(b)diff+=(uint32_t)(new_hi[x]-new_lo[x]+1);
+            if(a && b) {
+                int lo=old_lo[x]>new_lo[x]?old_lo[x]:new_lo[x];
+                int hi=old_hi[x]<new_hi[x]?old_hi[x]:new_hi[x];
+                if(hi>=lo)diff-=2u*(uint32_t)(hi-lo+1);
+            }
+            if(diff){++cols;pixels+=diff;}
+        }
+        scope_visual_changed_cols=cols;scope_visual_changed_pixels=pixels;
+        scope_visual_compare_valid=visual_compare?1u:0u;
+    }
     scope_capture_samples=n; scope_frame_rate_sps=rate;
+    if(fresh)++scope_visual_frame_seq;
 }
 /* Individual text fields: avoid transferring two full-width 32px strips. */
 static bool Scope_TextTask(void)
@@ -1307,16 +1683,33 @@ static uint32_t Scope_AutoVdiv(uint32_t vpp)
     return vdiv_table_mv[sizeof(vdiv_table_mv)/sizeof(vdiv_table_mv[0])-1u];
 }
 
+
 static uint32_t Scope_AutoTdiv(uint64_t mhz)
 {
-    /* Three periods in 12 divisions: T/div = 0.25/f seconds.
-     * Millihertz -> nanoseconds. Round and clamp before the uint32 cast. */
     if(!mhz) return auto_old_tdiv;
-    uint64_t ns=(250000000000ull+mhz/2u)/mhz;
-    if(ns>500000000ull) ns=500000000ull;
-    if(ns<2000ull) ns=2000ull;
-    return Scope_SelectTimebase((uint32_t)ns);
+
+    uint64_t ns = (250000000000ull + mhz/2u) / mhz;
+
+    if(ns > 500000000ull) ns = 500000000ull;
+    if(ns < 2000ull) ns = 2000ull;
+
+    uint32_t td = Scope_SelectTimebase((uint32_t)ns);
+
+    /* Avoid insufficient periods in roll mode. */
+    if(td >= ROLL_MIN_TDIV_NS && td < ns)
+    {
+        for(uint32_t i = 0;
+            i < sizeof(tdiv_table_ns)/sizeof(tdiv_table_ns[0]);
+            ++i)
+        {
+            if(tdiv_table_ns[i] >= ns)
+                return tdiv_table_ns[i];
+        }
+    }
+
+    return td;
 }
+
 
 static void Scope_AutoCancel(void)
 {
@@ -1717,12 +2110,17 @@ static void Scope_Wave_Task(void)
             if(!frame_valid) control_dirty=true;
             saved_n=n;saved_rate=rate;frame_valid=1u;redraw_wait=false;
             saved_shot_span=single_capture?scope_single_view_samples:0u;
-            Scope_Analyze(n,rate,saved_shot_span);frame_x=0;frame_stage=1u;frame_last_ms=now;
+            Scope_Analyze(n,rate,saved_shot_span,true);frame_x=0;frame_stage=1u;frame_last_ms=now;
             Scope_FreqUpdate(single_capture);
             if(!single_capture) Scope_DualDiag(n,rate,now);
             Scope_AutoOnCapture(n,now);
         } else if((redraw_wait || adc_test_status!=1u) && (frame_valid || redraw_wait)) {
             saved_n=0;saved_shot_span=0u;frame_valid=0;redraw_wait=false;
+            scope_visual_mode=scope_visual_trigger_q16=0u;
+            Scope_VisualReset();Scope_VisualVerticalReset();
+            scope_visual_phase_q16=scope_visual_raw_center_mv=0u;
+            scope_visual_changed_cols=scope_visual_changed_pixels=0u;
+            scope_visual_compare_valid=0u;
             scope_frequency_valid=scope_duty_valid=0;scope_capture_samples=0;
             scope_frequency_hz=0u;scope_frequency_millihz=0u;scope_duty_permille=0u;
             scope_frequency_method=scope_cross_frequency_hz=0u;
@@ -1737,7 +2135,7 @@ static void Scope_Wave_Task(void)
             frame_x=0;frame_stage=1u;control_dirty=true;frame_last_ms=now;
         } else if(frame_valid && saved_n && frame_vdiv_mv!=scope_vdiv_mv &&
                   frame_tdiv_ns==scope_tdiv_applied_ns) {
-            Scope_Analyze(saved_n,saved_rate,saved_shot_span);frame_x=0;frame_stage=1u;control_dirty=true;
+            Scope_Analyze(saved_n,saved_rate,saved_shot_span,false);frame_x=0;frame_stage=1u;control_dirty=true;
             if(!scope_frequency_valid) {Scope_FreqReset();scope_display_frequency_millihz=0u;}
         } else {
             if(control_dirty) Scope_StartText();
@@ -2007,7 +2405,7 @@ static void Scope_ControlsTask(void)
             else {
                 Scope_AutoCancel();scope_single_status=0u;
                 scope_running=!scope_running;control_dirty=true;
-                if(scope_running) {last_event=adc_event;last_roll_w=UINT32_MAX;Scope_FreqReset();}
+                if(scope_running) {last_event=adc_event;last_roll_w=UINT32_MAX;Scope_FreqReset();Scope_VisualReset();}
             }
         }
     }
@@ -2347,7 +2745,7 @@ static void Noise_TestTask(void)
             snap[2u*i+1u]=(uint16_t)((snap_words[i]>>16u)&0xfffu);
         }
         saved_n=SNAP_SAMPLES;saved_rate=adc_rate_sps;frame_valid=1u;saved_shot_span=0u;
-        Scope_Analyze(saved_n,saved_rate,0u);
+        Scope_Analyze(saved_n,saved_rate,0u,true);
         Scope_FreqUpdate(false);Scope_DualDiag(saved_n,saved_rate,now);
         frame_last_ms=now;redraw_wait=false;
     }
