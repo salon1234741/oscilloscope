@@ -90,7 +90,7 @@ _Static_assert(UI_FONT_W > 0 && UI_FONT_H > 0, "Invalid font dimensions");
 #define VISUAL_VERTICAL_MAX_HOLD_MV 150u
 #define VISUAL_VERTICAL_CONFIRM_FRAMES 6u
 /* Optional laboratory test signal on PA6. OFF for external measurements. */
-#define SCOPE_TEST_PWM_ENABLE 1u // tim3 PWM
+#define SCOPE_TEST_PWM_ENABLE 1u // ENABLE FOR PWM
 #define FFT_MAX_N          2048u
 #define FFT_MIN_N          128u
 #define FFT_SWITCH_HZ      1500000u
